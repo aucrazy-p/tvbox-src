@@ -853,6 +853,108 @@ export async function probeAll(items, opts = {}) {
   return out;
 }
 
+// ─────────────────── S9/S10 排序归并与产物组装 ───────────────────
+
+function decorateName(x) {
+  const base = String(x.name || x.key || '');
+  if (!x.ok) return `${base} [海外不可达]`;
+  return `${base} [${(x.ttfbMs / 1000).toFixed(1)}s]`;
+}
+
+function compareEntry(a, b) {
+  if (a.ok !== b.ok) return a.ok ? -1 : 1;
+  if (a.ok && b.ok && a.ttfbMs !== b.ttfbMs) return a.ttfbMs - b.ttfbMs;
+  return String(a.key).localeCompare(String(b.key));
+}
+
+/**
+ * 域名归并 + 分档排序 + Top N。
+ *
+ * 分三档：存活且在阈值内按 TTFB 升序 → 失败的不剔除只降级排尾并标注 →
+ * B 类网盘/磁力单独分区不占主榜名额。
+ *
+ * @param {object[]} entries
+ * @param {{topN?: number, maxTtfbMs?: number}} [opts]
+ * @returns {{main: object[], panB: object[]}}
+ */
+export function rankAndSelect(entries, opts = {}) {
+  const { topN = 66, maxTtfbMs = 8000 } = opts;
+
+  const panB = [];
+  const candidates = [];
+  for (const x of entries) {
+    (x && x.pan === 'B' ? panB : candidates).push(x);
+  }
+
+  const pick = (list) => {
+    const byDomain = new Map();
+    for (const x of list) {
+      if (!x) continue;
+      if (x.ok && x.ttfbMs > maxTtfbMs) continue;
+      const d = x.domain || '';
+      if (!d) continue;
+      const prev = byDomain.get(d);
+      if (!prev || compareEntry(x, prev) < 0) byDomain.set(d, x);
+    }
+    return [...byDomain.values()].sort(compareEntry).map((x) => ({ ...x, name: decorateName(x) }));
+  };
+
+  return { main: pick(candidates).slice(0, topN), panB: pick(panB) };
+}
+
+/** 只把 FongMi 认识的字段写进产物，内部字段（domain、ttfbMs、来源等）一律不落盘 */
+export function buildConfig(entries, spider = '') {
+  const sites = entries.map((x) => {
+    const out = { key: x.key, name: x.name, type: x.type, api: x.api };
+    if (x.ext !== undefined && x.ext !== null && x.ext !== '') out.ext = x.ext;
+    if (x.jar) out.jar = x.jar;
+    for (const f of ['searchable', 'quickSearch', 'filterable', 'playerType']) {
+      if (x[f] !== undefined) out[f] = x[f];
+    }
+    return out;
+  });
+
+  return { spider, sites, parses: [], lives: [], flags: [] };
+}
+
+/** 生成人读报告，失败与排除原因都要如实记录，不粉饰 */
+export function renderReport(entries, stats = {}) {
+  const lines = [];
+  lines.push('# TVBox 源站测速报告');
+  lines.push('');
+  lines.push(`生成时间：${new Date().toISOString()}`);
+  lines.push('');
+  lines.push('## 汇总');
+  lines.push('');
+
+  const rows = [
+    ['探测目标', stats.total],
+    ['存活', stats.alive],
+    ['入榜', stats.selected],
+    ['网盘/磁力（单列）', stats.panB],
+    ['配置源数', stats.sources],
+    ['站点总数', stats.sites],
+    ['csp 提取成功', stats.cspResolved],
+  ];
+  for (const [k, v] of rows) {
+    if (v !== undefined) lines.push(`- ${k}：${v}`);
+  }
+
+  lines.push('');
+  lines.push('## 入榜站点');
+  lines.push('');
+  lines.push('| # | 站点 | 类型 | 源站 | HTTP | TTFB(ms) |');
+  lines.push('|---|---|---|---|---|---|');
+
+  entries.forEach((x, i) => {
+    lines.push(
+      `| ${i + 1} | ${x.name} | ${x.type} | ${x.domain || ''} | ${x.status || 0} | ${x.ttfbMs} |`
+    );
+  });
+
+  return lines.join('\n') + '\n';
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
