@@ -695,6 +695,164 @@ export async function resolveCspOrigins(sites, fetchJson) {
   return { resolved, stats };
 }
 
+// ───────────────────────── S8 并发测速 ─────────────────────────
+
+const MIN_BODY_BYTES = 1024;
+
+/**
+ * 决定一个站点该探测什么地址。
+ * csp 站点测已解析出的源站根路径；CMS 站点测 api?ac=list；
+ * type3 的脚本站测脚本本身；其余测不了，返回 null。
+ *
+ * @param {object} site
+ * @param {Map<string, {origin: string, domain: string, pan: string|null}>|null} cspOrigins
+ * @returns {{url: string, kind: string, domain?: string, pan?: string|null}|null}
+ */
+export function buildProbeTarget(site, cspOrigins) {
+  const api = String(site.api || '').trim();
+  const type = Number(site.type);
+
+  if (/^csp_/.test(api)) {
+    const r = cspOrigins && cspOrigins.get(site.key);
+    if (!r) return null;
+    return { url: r.origin, kind: 'csp', domain: r.domain, pan: r.pan || null };
+  }
+
+  if (type === 0 || type === 1 || type === 2) {
+    if (!/^https?:\/\//i.test(api)) return null;
+    return { url: api + (api.includes('?') ? '&ac=list' : '?ac=list'), kind: 'cms' };
+  }
+
+  if (type === 3) {
+    if (/^https?:\/\//i.test(api)) return { url: api, kind: 'script' };
+    return null;
+  }
+
+  return null;
+}
+
+/** 给不理会 AbortSignal 的 Promise 也加一道超时，避免注入实现时永久悬挂 */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(Object.assign(new Error(`timeout after ${ms}ms`), { name: 'TimeoutError' })),
+      ms
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * 单站探测：只测 TTFB 与响应体大小，不测带宽。
+ * @param {string} url
+ * @param {{timeoutMs?: number, fetchImpl?: Function}} [opts]
+ * @returns {Promise<{url: string, ok: boolean, status: number, ttfbMs: number, bytes: number, error: string}>}
+ */
+export async function probeOne(url, opts = {}) {
+  const { timeoutMs = 8000, fetchImpl = fetch, validate = 'size' } = opts;
+  const started = Date.now();
+
+  try {
+    const res = await withTimeout(
+      fetchImpl(url, {
+        method: 'GET',
+        headers: { 'User-Agent': UA_BROWSER },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+      timeoutMs
+    );
+    const ttfbMs = Date.now() - started;
+
+    if (!res.ok) {
+      return { url, ok: false, status: res.status, ttfbMs, bytes: 0, error: `HTTP ${res.status}` };
+    }
+
+    const body = await res.text();
+    const bytes = body.length;
+
+    if (validate === 'cms') {
+      let j = null;
+      try {
+        j = JSON.parse(body);
+      } catch {
+        return { url, ok: false, status: res.status, ttfbMs, bytes, error: '返回不是 JSON' };
+      }
+      const hasList = Array.isArray(j && j.list) && j.list.length > 0;
+      const hasClass = Array.isArray(j && j.class) && j.class.length > 0;
+      if (!hasList && !hasClass) {
+        return { url, ok: false, status: res.status, ttfbMs, bytes, error: 'JSON 里没有非空 list/class' };
+      }
+      return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
+    }
+
+    if (bytes < MIN_BODY_BYTES) {
+      return { url, ok: false, status: res.status, ttfbMs, bytes, error: `内容过小 (${bytes}B)` };
+    }
+    return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
+  } catch (e) {
+    return {
+      url,
+      ok: false,
+      status: 0,
+      ttfbMs: Date.now() - started,
+      bytes: 0,
+      error: e && e.name === 'TimeoutError' ? `timeout after ${timeoutMs}ms` : String((e && e.message) || e),
+    };
+  }
+}
+
+/**
+ * 并发池探测。超过整体预算的排队条目直接记超时，不无限等待。
+ * @param {Array<{key: string, url: string}>} items
+ * @param {{concurrency?: number, timeoutMs?: number, budgetMs?: number, fetchImpl?: Function}} [opts]
+ * @returns {Promise<Array<object>>}
+ */
+export async function probeAll(items, opts = {}) {
+  const {
+    concurrency = 16,
+    timeoutMs = 8000,
+    budgetMs = 360000,
+    fetchImpl = fetch,
+  } = opts;
+
+  const started = Date.now();
+  const out = new Array(items.length);
+  let idx = 0;
+
+  const worker = async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      const item = items[i];
+
+      if (Date.now() - started > budgetMs) {
+        out[i] = {
+          key: item.key,
+          url: item.url,
+          ok: false,
+          status: 0,
+          ttfbMs: 0,
+          bytes: 0,
+          error: 'timeout: 超出整体预算',
+        };
+        continue;
+      }
+
+      const r = await probeOne(item.url, {
+        timeoutMs,
+        fetchImpl,
+        validate: item.validate || 'size',
+      });
+      out[i] = { key: item.key, ...r };
+    }
+  };
+
+  const workers = Math.min(concurrency, Math.max(items.length, 1));
+  await Promise.all(Array.from({ length: workers }, worker));
+  return out;
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
