@@ -482,6 +482,219 @@ export async function checkJars(urls, fetchImpl = fetch) {
   return result;
 }
 
+// ─────────────────── S7 csp 源站提取（核心） ───────────────────
+
+/** 需自备网盘凭证，硬剔除：站点本身没有内容，靠用户自己的 token 才能工作 */
+const PAN_A = new Set([
+  'PanQuark', 'PanAli', 'PanUC', 'PanUc', 'PanBaidu', 'PanXunlei', 'PanTianyi',
+  'Pan123', 'PanGuangya', 'PanConfigGuard', 'MyPanGuard', 'MyDriveGuard',
+  'AListGuard', 'WebDAVGuard', 'EmbyGuard', 'EmbyDiyGuard', 'FakeAi115ShareGuard',
+]);
+
+/** 分享搜索与磁力：可测但单列，不进主榜 */
+const PAN_B = new Set([
+  'PanWebShare', 'PanWebShare123', 'PanWebShareKF', 'PanWebQu', 'PanSou',
+  'SixVGuard', 'JPJGuard', 'BttwooGuard', 'SeedhubGuard', 'Jianpian', 'New6v',
+  'Xunlei8', 'MeijuMi',
+]);
+
+/**
+ * 判定 csp 解析器是否属于网盘类。
+ * @param {string} api 形如 csp_PanQuark
+ * @returns {'A'|'B'|null}
+ */
+export function classifyPan(api) {
+  const name = String(api || '').replace(/^csp_/, '');
+  if (PAN_A.has(name)) return 'A';
+  if (PAN_B.has(name)) return 'B';
+  return null;
+}
+
+const MAX_EXT_DEPTH = 3;
+
+/** 明显不能作为影视源站的地址：本机、内网、无域名 */
+function isUnusableHost(host) {
+  if (!host) return true;
+  const h = host.split(':')[0].toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0') return true;
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (h === 'example.com' || h.endsWith('.local')) return true;
+  return false;
+}
+
+/**
+ * 把一个「配置文件地址」拉下来，读出其中声明的源站。
+ * 只认 主页url / homeUrl，读不到就返回 null —— 不做猜测。
+ */
+async function readHomeUrlFromConfig(url, fetchJson, depth) {
+  if (!fetchJson || depth > MAX_EXT_DEPTH) return null;
+  try {
+    const cfg = await fetchJson(url);
+    if (!cfg || typeof cfg !== 'object') return null;
+    const home = cfg['主页url'] || cfg.homeUrl || cfg.homeUrl_home;
+    if (typeof home === 'string' && /^https?:\/\//i.test(home.trim())) return home.trim();
+  } catch {
+    /* 拉不到或不是 JSON：调用方决定如何降级 */
+  }
+  return null;
+}
+
+/**
+ * 从 ext 里提取源站地址。四类形态分派，提取不到返回 null，不猜。
+ *
+ * 关键区分：ext 指向「配置文件」时（.json 后缀，或 {json:...}），
+ * 必须拉取读 主页url；只有拉不到时才判定失败。
+ * 否则会把配置托管站（gh-proxy、kstore 之类）误当成影视源站，
+ * 测速就打在了错误对象上。
+ *
+ * @param {any} ext
+ * @param {string} baseUrl 该站点所属配置源地址，用于解析相对路径
+ * @param {Function|null} fetchJson (url) => Promise<object>
+ * @param {number} [depth]
+ * @returns {Promise<string|null>}
+ */
+export async function extractOriginFromExt(ext, baseUrl, fetchJson, depth = 0) {
+  if (ext === null || ext === undefined) return null;
+  if (depth > MAX_EXT_DEPTH) return null;
+
+  if (typeof ext === 'string') {
+    const s = ext.trim();
+    if (!s) return null;
+
+    // 相对路径只可能是配置文件的写法（./XBPQ/x.json）。加密串、解析器内部代号
+    // 也长这样但不含 .json，必须在这里挡掉，否则会被拼成一个假 URL 当源站。
+    if (!/^https?:\/\//i.test(s)) {
+      if (!/\.json($|[?#])/i.test(s)) return null;
+      return readHomeUrlFromConfig(absolutize(s, baseUrl), fetchJson, depth);
+    }
+
+    if (/\.json($|[?#])/i.test(s)) {
+      return readHomeUrlFromConfig(s, fetchJson, depth);
+    }
+
+    // 无后缀绝对地址：可能是配置路径（如 https://host/Douban），也可能是源站本身。
+    // 有 fetchJson 时先探一次是不是配置，探不到才当源站。
+    if (fetchJson && depth === 0) {
+      const home = await readHomeUrlFromConfig(s, fetchJson, depth);
+      if (home) return home;
+    }
+    return s;
+  }
+
+  if (typeof ext === 'object') {
+    if (Array.isArray(ext.site)) {
+      const first = ext.site.find((x) => typeof x === 'string' && /^https?:\/\//i.test(x.trim()));
+      return first ? first.trim() : null;
+    }
+    if (typeof ext.url === 'string' && /^https?:\/\//i.test(ext.url.trim())) {
+      return ext.url.trim();
+    }
+    if (typeof ext.json === 'string' && ext.json.trim()) {
+      // 显式声明的配置指针，必须按配置解析，不能当源站
+      return readHomeUrlFromConfig(absolutize(ext.json, baseUrl), fetchJson, depth + 1);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 对所有 csp 站点解析源站。A 类直接剔除，B 类标记后照常解析。
+ * 同一个 ext 只拉取一次。
+ *
+ * @param {object[]} sites
+ * @param {Function|null} fetchJson
+ * @returns {Promise<{resolved: Map<string, {origin: string, domain: string, pan: string|null}>, stats: object}>}
+ */
+export async function resolveCspOrigins(sites, fetchJson) {
+  const cache = new Map();
+  const resolved = new Map();
+  const stats = {
+    cspTotal: 0,
+    panA: 0,
+    panB: 0,
+    resolvedCount: 0,
+    unresolved: 0,
+    nonCsp: 0,
+    unusableHost: 0,
+    configHost: 0,
+  };
+  const pending = [];
+
+  // 本次抓取用到的配置分发域名。这类域名托管别人的配置，
+  // 被误判成源站会导致测速打错对象（实测 gh-proxy / kstore / szyyds 都中过招）。
+  const configHosts = new Set();
+  for (const s of sites) {
+    try {
+      configHosts.add(new URL(s.sourceUrl).host.toLowerCase());
+    } catch {
+      /* 忽略非法 sourceUrl */
+    }
+  }
+
+  for (const site of sites) {
+    const api = String(site.api || '');
+    if (!/^csp_/.test(api)) {
+      stats.nonCsp++;
+      continue;
+    }
+    stats.cspTotal++;
+
+    const pan = classifyPan(api);
+    if (pan === 'A') {
+      stats.panA++;
+      continue;
+    }
+    if (pan === 'B') stats.panB++;
+    pending.push({ site, pan });
+  }
+
+  const getJson = (url) => {
+    if (!cache.has(url)) cache.set(url, fetchJson(url));
+    return cache.get(url);
+  };
+
+  let idx = 0;
+  const worker = async () => {
+    while (idx < pending.length) {
+      const { site, pan } = pending[idx++];
+      const origin = await extractOriginFromExt(
+        site.ext,
+        site.sourceUrl || '',
+        fetchJson ? getJson : null
+      );
+
+      let domain = '';
+      if (origin) {
+        try {
+          domain = new URL(origin).host.toLowerCase();
+        } catch {
+          domain = '';
+        }
+      }
+
+      if (!origin) {
+        stats.unresolved++;
+        continue;
+      }
+      if (!domain || isUnusableHost(domain)) {
+        stats.unusableHost++;
+        continue;
+      }
+      if (configHosts.has(domain)) {
+        stats.configHost++;
+        continue;
+      }
+
+      resolved.set(site.key, { origin, domain, pan });
+      stats.resolvedCount++;
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(8, pending.length || 1) }, worker));
+  return { resolved, stats };
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
