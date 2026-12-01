@@ -437,6 +437,51 @@ export function collectSites(configs) {
   return { sites, stats };
 }
 
+// ───────────────────────── S6 jar 可达性检测 ─────────────────────────
+
+/**
+ * 并发探测 jar 是否可下载。空串、assets://、非法地址直接判 false 且不发请求。
+ * 同一个 URL 只探测一次。
+ * @param {string[]} urls
+ * @param {Function} [fetchImpl]
+ * @returns {Promise<Map<string, boolean>>}
+ */
+export async function checkJars(urls, fetchImpl = fetch) {
+  const result = new Map();
+  const todo = [];
+
+  for (const raw of urls) {
+    const u = String(raw || '').trim();
+    if (result.has(u)) continue;
+    if (!/^https?:\/\//i.test(u)) {
+      result.set(u, false);
+      continue;
+    }
+    result.set(u, false);
+    todo.push(u);
+  }
+
+  let idx = 0;
+  const worker = async () => {
+    while (idx < todo.length) {
+      const u = todo[idx++];
+      try {
+        const res = await fetchImpl(u, {
+          method: 'GET',
+          headers: { 'User-Agent': UA_OKHTTP, Range: 'bytes=0-0' },
+          signal: AbortSignal.timeout(10000),
+        });
+        result.set(u, !!res.ok);
+      } catch {
+        result.set(u, false);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(8, todo.length) }, worker));
+  return result;
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
