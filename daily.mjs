@@ -6,9 +6,12 @@
  * 本文件既是 CLI（直接 node daily.mjs），也是模块（测试里 import 纯函数）。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { webcrypto } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 export const VERSION = '1.0.0';
 
@@ -953,6 +956,148 @@ export function renderReport(entries, stats = {}) {
   });
 
   return lines.join('\n') + '\n';
+}
+
+// ───────────────────────── S11 发布 ─────────────────────────
+
+/**
+ * 写本机发布目录（web 根目录）。目录不存在时自动创建。
+ * @param {string} dir
+ * @param {Record<string, string>} files
+ */
+export async function publishLocal(dir, files) {
+  if (!dir) throw new Error('本机发布目录未配置（publish.local.dir）');
+  mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(dir, name), content);
+  }
+}
+
+const SFTP_TIMEOUT_MS = 60000;
+
+/**
+ * 用系统 sftp 命令上传。不引入 npm 包，VPS 装完系统就有 openssh-client。
+ * 上传失败不抛错，返回 {ok:false, error} —— 由调用方决定是否影响退出码。
+ *
+ * @param {object} cfg publish.sftp
+ * @param {Record<string, string>} files
+ * @param {{spawnImpl?: Function}} [opts]
+ * @returns {Promise<{ok: boolean, skipped?: boolean, error?: string}>}
+ */
+export async function publishSftp(cfg, files, opts = {}) {
+  const { spawnImpl = spawn } = opts;
+
+  if (!cfg || !cfg.enabled) return { ok: true, skipped: true };
+  if (!cfg.host || !cfg.user) {
+    return { ok: false, error: 'SFTP 主机或用户名未配置' };
+  }
+
+  const port = String(cfg.port || 22);
+  const remoteDir = String(cfg.remoteDir || '/');
+
+  const args = [];
+  if (cfg.auth === 'key' && cfg.keyPath) {
+    try {
+      chmodSync(cfg.keyPath, 0o600);
+    } catch {
+      /* 文件可能不存在或不在本机，交给 sftp 报错 */
+    }
+    args.push('-i', cfg.keyPath);
+  }
+  args.push('-P', port);
+  args.push('-o', 'StrictHostKeyChecking=accept-new');
+  args.push('-o', 'BatchMode=yes');
+  args.push('-o', 'ConnectTimeout=15');
+  args.push('-b', '-');
+  args.push(`${cfg.user}@${cfg.host}`);
+
+  // 先把产物落到临时目录，批处理里再 put 上去（sftp 的 put 只接受本地文件路径）
+  const tmpDir = join(tmpdir(), `tvbox-pub-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(tmpDir, name), content);
+  }
+
+  let script = `-mkdir ${remoteDir}\n`;
+  script += `cd ${remoteDir}\n`;
+  for (const name of Object.keys(files)) {
+    script += `-rm ${name}\n`;
+    script += `put "${join(tmpDir, name)}" ${name}\n`;
+  }
+
+  return new Promise((resolve) => {
+    let stderr = '';
+    let settled = false;
+    const done = (r) => {
+      if (!settled) {
+        settled = true;
+        resolve(r);
+      }
+    };
+
+    let child;
+    try {
+      child = spawnImpl('sftp', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (e) {
+      return done({ ok: false, error: `无法启动 sftp: ${e.message}` });
+    }
+
+    if (child.stderr && child.stderr.on) {
+      child.stderr.on('data', (d) => {
+        stderr += String(d);
+      });
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill && child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      done({ ok: false, error: `SFTP 超时（${SFTP_TIMEOUT_MS}ms）` });
+    }, SFTP_TIMEOUT_MS);
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) done({ ok: true });
+      else done({ ok: false, error: `sftp 退出码 ${code}: ${stderr.trim().slice(0, 300)}` });
+    });
+
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      done({ ok: false, error: `sftp 执行失败: ${e.message}` });
+    });
+
+    try {
+      child.stdin.end(script);
+    } catch {
+      /* 进程可能已退出 */
+    }
+  });
+}
+
+/**
+ * 按 runtime 发布到所有启用目标。
+ * 本机目录失败才算整体失败；SFTP 失败只记录，不阻断。
+ */
+export async function publish(runtime, files, opts = {}) {
+  const result = { local: null, sftp: null, ok: true };
+
+  if (runtime?.publish?.local?.enabled) {
+    try {
+      await publishLocal(runtime.publish.local.dir, files);
+      result.local = { ok: true };
+    } catch (e) {
+      result.local = { ok: false, error: e.message };
+      result.ok = false;
+    }
+  }
+
+  if (runtime?.publish?.sftp?.enabled) {
+    result.sftp = await publishSftp(runtime.publish.sftp, files, opts);
+  }
+
+  return result;
 }
 
 function printHelp() {
