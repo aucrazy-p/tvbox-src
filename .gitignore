@@ -1,0 +1,24 @@
+# ==== New-Proj 架构 ====
+# out/ 是指向 D:\WorkSync 的 junction，产物不进 Git
+# 本段由 New-Proj.ps1 维护，可手工补充，勿删首行
+out/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+target/
+.next/
+.cache/
+*.log
+Thumbs.db
+.DS_Store
+
+# ==== tvbox-src ====
+# 运行时配置与私钥：含 SFTP 主机、用户名、密码，绝不入库
+runtime.json
+id_ed25519
+id_ed25519.pub
+*.pem
+*.key

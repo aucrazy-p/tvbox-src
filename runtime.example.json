@@ -1,0 +1,31 @@
+{
+  "output": {
+    "topN": 66,
+    "maxTtfbMs": 8000,
+    "keepRuns": 30
+  },
+  "probe": {
+    "concurrency": 16,
+    "timeoutMs": 8000,
+    "budgetMs": 360000
+  },
+  "publish": {
+    "local": {
+      "enabled": true,
+      "dir": "/www/wwwroot/tvbox"
+    },
+    "sftp": {
+      "enabled": false,
+      "host": "",
+      "port": 3535,
+      "user": "",
+      "auth": "key",
+      "keyPath": "/opt/tvbox/id_ed25519",
+      "password": "",
+      "remoteDir": "/tvbox"
+    }
+  },
+  "schedule": {
+    "onCalendar": "*-*-* 06:00:00"
+  }
+}
