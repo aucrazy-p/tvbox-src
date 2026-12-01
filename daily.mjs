@@ -72,6 +72,90 @@ export function loadRuntime(path = '/opt/tvbox/runtime.json') {
   }
 }
 
+// ───────────────────────── S2 源列表抓取与解析 ─────────────────────────
+
+export const DEFAULT_SOURCE_LIST_URL = 'https://juwanhezi.com/jsonlist';
+
+const UA_BROWSER =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const UA_OKHTTP = 'okhttp/3.12.0';
+
+const SOURCE_ROW_RE =
+  /<label[^>]*>([^<]+)<\/label>[\s\S]{0,500}?<input[^>]*value="([^"]+)"[\s\S]{0,500}?data-status="(\d+)"[\s\S]{0,200}?data-speed="(\d+)"/g;
+
+/**
+ * 解析 juwanhezi 源列表页。抓不到任何线路时抛错 ——
+ * 页面改版或被拦截时静默返回空数组会导致发布空配置覆盖线上。
+ * @param {string} html
+ * @returns {Array<{name: string, url: string, status: number, speed: number}>}
+ */
+export function parseSourceListHtml(html) {
+  const rows = [];
+  for (const m of String(html).matchAll(SOURCE_ROW_RE)) {
+    rows.push({
+      name: m[1].trim(),
+      url: m[2].trim(),
+      status: Number(m[3]),
+      speed: Number(m[4]),
+    });
+  }
+  if (rows.length === 0) {
+    throw new Error(
+      'SourceListEmpty: 未从源列表页解析到任何线路，页面可能已改版或被网络拦截'
+    );
+  }
+  return rows;
+}
+
+/**
+ * 抓取源列表并返回其中正常（status===0）且去重后的条目。
+ *
+ * 单仓源与多仓源在站点的两个分页里（`?type=many`），互不重叠，必须一并抓取，
+ * 否则输入规模会少掉约 20%。本地包分页（`?type=local`）是网盘分享链接，
+ * 不是配置文件，跳过。
+ *
+ * @param {object} runtime
+ * @param {Function} [fetchImpl] 便于测试注入
+ * @returns {Promise<Array<{name: string, url: string}>>}
+ */
+export async function fetchSourceList(runtime, fetchImpl = fetch) {
+  const base = String(runtime?.source?.listUrl || DEFAULT_SOURCE_LIST_URL).trim();
+  const endpoints = [base];
+  if (!/[?&]type=/.test(base)) {
+    endpoints.push(base + (base.includes('?') ? '&' : '?') + 'type=many');
+  }
+
+  const rows = [];
+  const failures = [];
+  for (const u of endpoints) {
+    try {
+      const res = await fetchImpl(u, {
+        headers: { 'User-Agent': UA_BROWSER },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      rows.push(...parseSourceListHtml(await res.text()));
+    } catch (e) {
+      failures.push(`${u} -> ${e.message}`);
+    }
+  }
+
+  if (rows.length === 0) {
+    throw new Error('SourceListEmpty: 所有源列表分页均未解析到线路。' + failures.join(' | '));
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    if (r.status !== 0) continue;
+    if (!/^https?:\/\//i.test(r.url)) continue;
+    if (seen.has(r.url)) continue;
+    seen.add(r.url);
+    out.push({ name: r.name, url: r.url });
+  }
+  return out;
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
