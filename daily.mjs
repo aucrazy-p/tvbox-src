@@ -6,7 +6,7 @@
  * 本文件既是 CLI（直接 node daily.mjs），也是模块（测试里 import 纯函数）。
  */
 
-import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { webcrypto } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -1100,6 +1100,238 @@ export async function publish(runtime, files, opts = {}) {
   return result;
 }
 
+// ─────────────────── 主流程串联 ───────────────────
+
+function runStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/**
+ * 全流程：抓源 → 拉配置 → 规范化 → jar 检测 → csp 提取 → 测速 → 排序 → 发布。
+ * 所有依赖可注入，便于测试。
+ *
+ * @param {object} runtime
+ * @param {object} [deps]
+ * @param {{dryRun?: boolean, verbose?: boolean}} [opts]
+ * @returns {Promise<{exitCode: number, runDir: string, error?: string, stats: object}>}
+ */
+export async function runPipeline(runtime, deps = {}, opts = {}) {
+  const { dryRun = false, verbose = false } = opts;
+  const {
+    fetchSourceList: doSources = fetchSourceList,
+    fetchConfig: doFetchConfig = fetchConfig,
+    collectSites: doCollect = collectSites,
+    checkJars: doCheckJars = checkJars,
+    resolveCspOrigins: doResolve = resolveCspOrigins,
+    buildProbeTarget: doBuildTarget = buildProbeTarget,
+    probeAll: doProbeAll = probeAll,
+    rankAndSelect: doRank = rankAndSelect,
+    buildConfig: doBuildConfig = buildConfig,
+    renderReport: doRender = renderReport,
+    publish: doPublish = publish,
+    outDir = 'out',
+    logger = console,
+  } = deps;
+
+  const stats = {};
+  const step = (n, msg) => logger.log(`[${n}/8] ${msg}`);
+
+  try {
+    step(1, '抓取源列表…');
+    const sources = await doSources(runtime);
+    stats.sources = sources.length;
+    if (!sources.length) {
+      return { exitCode: 1, runDir: '', error: '源列表为空，停止（不用空配置覆盖线上）', stats };
+    }
+
+    step(2, `抓取 ${sources.length} 个配置源…`);
+    const configs = [];
+    const failures = [];
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(6, sources.length) }, async () => {
+        while (cursor < sources.length) {
+          const src = sources[cursor++];
+          try {
+            const { config, via } = await doFetchConfig(src.url);
+            configs.push({ url: src.url, name: src.name, config });
+            if (verbose) logger.log(`      OK  ${src.name} (${via})`);
+          } catch (e) {
+            failures.push(`${src.name}: ${e.message}`);
+            if (verbose) logger.log(`      FAIL ${src.name}: ${e.message.slice(0, 80)}`);
+          }
+        }
+      })
+    );
+    stats.configs = configs.length;
+    stats.configFailures = failures.length;
+    logger.log(`      成功 ${configs.length} / 失败 ${failures.length}`);
+    if (!configs.length) {
+      return { exitCode: 1, runDir: '', error: '所有配置源均解析失败', stats };
+    }
+
+    step(3, '规范化与去重…');
+    const { sites, stats: collectStats } = doCollect(configs);
+    stats.sites = sites.length;
+    stats.skippedConfigs = collectStats.skippedConfigs;
+    logger.log(`      站点 ${sites.length}（跳过配置 ${collectStats.skippedConfigs}）`);
+
+    step(4, 'jar 可达性检测…');
+    const jarUrls = [...new Set(sites.map((s) => s.jar).filter(Boolean))];
+    const jarOk = await doCheckJars(jarUrls);
+    const deadJarCount = [...jarOk.values()].filter((v) => !v).length;
+    stats.jars = jarUrls.length;
+    stats.deadJars = deadJarCount;
+    logger.log(`      jar ${jarUrls.length} 个，不可达 ${deadJarCount} 个`);
+
+    step(5, 'csp 源站提取…');
+    const fetchJson = async (url) => {
+      const { config } = await doFetchConfig(url);
+      return config;
+    };
+    const { resolved, stats: cspStats } = await doResolve(sites, fetchJson);
+    Object.assign(stats, { csp: cspStats });
+    logger.log(
+      `      csp ${cspStats.cspTotal}，网盘A剔除 ${cspStats.panA}，提取成功 ${cspStats.resolvedCount}`
+    );
+
+    step(6, '构造探测目标并测速…');
+    const byDomain = new Map();
+    for (const entry of resolved.values()) {
+      if (!byDomain.has(entry.domain)) byDomain.set(entry.domain, entry);
+    }
+
+    const targets = [];
+    for (const [domain, v] of byDomain) {
+      targets.push({ key: 'csp:' + domain, url: v.origin, validate: 'size', kind: 'csp', pan: v.pan, domain });
+    }
+    const siteByKey = new Map(sites.map((s) => [s.key, s]));
+    for (const s of sites) {
+      const t = doBuildTarget(s, null);
+      if (!t || t.kind === 'csp') continue;
+      targets.push({
+        key: s.key,
+        url: t.url,
+        validate: t.kind === 'cms' ? 'cms' : 'size',
+        kind: t.kind,
+        pan: null,
+        domain: safeHost(t.url),
+      });
+    }
+    stats.targets = targets.length;
+
+    const probes = await doProbeAll(targets, {
+      concurrency: runtime.probe.concurrency,
+      timeoutMs: runtime.probe.timeoutMs,
+      budgetMs: runtime.probe.budgetMs,
+    });
+    const okCount = probes.filter((p) => p.ok).length;
+    stats.probed = probes.length;
+    stats.alive = okCount;
+    logger.log(`      探测 ${probes.length}，存活 ${okCount}（${((okCount / (probes.length || 1)) * 100).toFixed(1)}%）`);
+
+    step(7, '排序归并…');
+    const entries = [];
+    for (const p of probes) {
+      const t = targets.find((x) => x.key === p.key);
+      const src = siteByKey.get(p.key);
+      entries.push({
+        key: p.key,
+        name: src ? src.name || src.key : p.key,
+        domain: t ? t.domain : safeHost(p.url),
+        type: src ? src.type : 3,
+        api: src ? src.api : p.url,
+        ext: src ? src.ext : '',
+        jar: src ? src.jar : '',
+        ttfbMs: p.ttfbMs,
+        ok: p.ok,
+        status: p.status,
+        bytes: p.bytes,
+        error: p.error,
+        pan: t ? t.pan : null,
+        searchable: src ? src.searchable : undefined,
+        quickSearch: src ? src.quickSearch : undefined,
+      });
+    }
+
+    const { main, panB } = doRank(entries, {
+      topN: runtime.output.topN,
+      maxTtfbMs: runtime.output.maxTtfbMs,
+    });
+    stats.selected = main.length;
+    stats.panB = panB.length;
+    logger.log(`      主榜 ${main.length}，网盘/磁力单列 ${panB.length}`);
+
+    step(8, '组装、写入与发布…');
+    const spider = pickSpider(sites);
+    const config = doBuildConfig(main, spider);
+    const report = doRender(main, stats);
+    const sourcesTxt = sources.map((s) => `${s.name}\t${s.url}`).join('\n') + '\n';
+
+    if (dryRun) {
+      logger.log('      --dry-run：不写产物、不发布');
+      return { exitCode: 0, runDir: '', stats };
+    }
+
+    const runDir = join(outDir, runStamp());
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'config.json'), JSON.stringify(config, null, 2));
+    writeFileSync(join(runDir, 'report.md'), report);
+    writeFileSync(join(runDir, 'sources.txt'), sourcesTxt);
+
+    try {
+      const latest = join(outDir, 'latest');
+      if (existsSync(latest)) unlinkSync(latest);
+      symlinkSync(runDir, latest, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch {
+      writeFileSync(join(outDir, 'latest.txt'), runDir);
+    }
+
+    const pub = await doPublish(runtime, {
+      'config.json': JSON.stringify(config, null, 2),
+      'report.md': report,
+    });
+    if (pub.local && pub.local.ok === false) {
+      logger.error(`      本机发布失败：${pub.local.error}`);
+    }
+    if (pub.sftp && pub.sftp.ok === false) {
+      logger.warn(`      SFTP 发布失败（不影响本机）：${pub.sftp.error}`);
+    }
+    logger.log(`      完成，产物目录 ${runDir}`);
+
+    return { exitCode: pub.ok === false ? 1 : 0, runDir, stats };
+  } catch (e) {
+    return { exitCode: 1, runDir: '', error: String((e && e.message) || e), stats };
+  }
+}
+
+function safeHost(url) {
+  try {
+    return new URL(url).host.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/** 全局 spider 取出现次数最多的那个 jar，覆盖最广 */
+function pickSpider(sites) {
+  const count = new Map();
+  for (const s of sites) {
+    if (!s.jar) continue;
+    count.set(s.jar, (count.get(s.jar) || 0) + 1);
+  }
+  let best = '';
+  let max = 0;
+  for (const [jar, n] of count) {
+    if (n > max) {
+      max = n;
+      best = jar;
+    }
+  }
+  return best;
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
@@ -1123,10 +1355,18 @@ async function main() {
     printHelp();
     return 0;
   }
-  console.log(`tvbox-src v${VERSION}（骨架阶段，主流程待接入）`);
-  const runtime = loadRuntime();
-  console.log(`配置: topN=${runtime.output.topN} 并发=${runtime.probe.concurrency}`);
-  return 0;
+
+  const dryRun = argv.includes('--dry-run');
+  const verbose = argv.includes('--verbose');
+  const ci = argv.indexOf('--config');
+  const cfgPath = ci >= 0 ? argv[ci + 1] : undefined;
+
+  const runtime = loadRuntime(cfgPath || '/opt/tvbox/runtime.json');
+  console.log(`tvbox-src v${VERSION}${dryRun ? ' [dry-run]' : ''}`);
+
+  const r = await runPipeline(runtime, {}, { dryRun, verbose });
+  if (r.error) console.error('失败: ' + r.error);
+  return r.exitCode;
 }
 
 const isDirectRun =
