@@ -333,6 +333,110 @@ export async function fetchConfig(url, fetchImpl = fetch) {
   throw new Error(`无法解析配置 ${url}: ${attempts.join(' | ')}`);
 }
 
+// ───────────────────── S4/S5 规范化与去重 ─────────────────────
+
+/**
+ * 把相对地址按配置源地址解析成绝对地址。已是绝对地址时原样返回。
+ * @param {string} raw
+ * @param {string} base
+ * @returns {string}
+ */
+export function absolutize(raw, base) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  try {
+    return new URL(s, base).href;
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * 规范化单个站点。缺少 key 或 api 的返回 null。
+ * @param {object} site
+ * @param {string} baseUrl 该站点所属配置源的地址
+ * @param {string} globalJar 全局 spider
+ * @returns {object|null}
+ */
+export function normalizeSite(site, baseUrl, globalJar = '') {
+  if (!site || typeof site !== 'object') return null;
+  const key = typeof site.key === 'string' ? site.key.trim() : '';
+  const api = typeof site.api === 'string' ? site.api.trim() : '';
+  if (!key || !api) return null;
+
+  const out = { ...site, key, api };
+
+  // jar：空则继承全局；assets:// 是 APK 内置资源，通用客户端拿不到
+  const rawJar = typeof site.jar === 'string' ? site.jar.trim() : '';
+  if (!rawJar) {
+    out.jar = globalJar ? absolutize(globalJar, baseUrl) : '';
+    out.jarUnusable = false;
+  } else if (/^assets:\/\//i.test(rawJar)) {
+    out.jar = '';
+    out.jarUnusable = true;
+  } else {
+    out.jar = absolutize(rawJar, baseUrl);
+    out.jarUnusable = false;
+  }
+
+  // ext：字符串则绝对化，对象（如 {site:[...]}）原样保留
+  if (typeof site.ext === 'string' && site.ext.trim()) {
+    out.ext = absolutize(site.ext, baseUrl);
+  } else if (site.ext && typeof site.ext === 'object') {
+    out.ext = site.ext;
+  } else {
+    out.ext = '';
+  }
+
+  return out;
+}
+
+/**
+ * 汇总多个配置源的站点，做规范化 + key 去重。
+ * @param {Array<{url: string, name?: string, config: object}>} configs
+ * @returns {{sites: object[], stats: object}}
+ */
+export function collectSites(configs) {
+  const stats = {
+    configs: configs.length,
+    skippedConfigs: 0,
+    rawSites: 0,
+    droppedSites: 0,
+  };
+  const sites = [];
+  const keyCount = new Map();
+
+  for (const item of configs) {
+    const list = item?.config?.sites;
+    if (!Array.isArray(list)) {
+      stats.skippedConfigs++;
+      continue;
+    }
+    const globalJar = typeof item.config.spider === 'string' ? item.config.spider : '';
+
+    for (const raw of list) {
+      stats.rawSites++;
+      const norm = normalizeSite(raw, item.url, globalJar);
+      if (!norm) {
+        stats.droppedSites++;
+        continue;
+      }
+      norm.sourceUrl = item.url;
+      norm.sourceName = item.name || '';
+
+      const seen = keyCount.get(norm.key) || 0;
+      keyCount.set(norm.key, seen + 1);
+      if (seen > 0) norm.key = `${norm.key}-${seen + 1}`;
+
+      sites.push(norm);
+    }
+  }
+
+  stats.dedupedSites = sites.length;
+  return { sites, stats };
+}
+
 function printHelp() {
   console.log(`tvbox-src v${VERSION} · 多源聚合 + csp 源站测速 + Top 66 输出
 
