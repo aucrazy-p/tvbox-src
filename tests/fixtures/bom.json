@@ -1,0 +1,9 @@
+﻿{
+  "wallpaper": "https://w.example.com/x.jpg",
+  "sites": [
+    {
+      "key": "c",
+      "api": "https://x.com/c"
+    }
+  ]
+}

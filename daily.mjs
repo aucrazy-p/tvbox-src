@@ -8,6 +8,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { webcrypto } from 'node:crypto';
 
 export const VERSION = '1.0.0';
 
@@ -154,6 +155,182 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     out.push({ name: r.name, url: r.url });
   }
   return out;
+}
+
+// ───────────────────────── S3 配置拉取与解码 ─────────────────────────
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
+/** 去掉开头的 U+FEFF（部分源站返回带 BOM 的 JSON） */
+export function stripBom(s) {
+  return String(s).replace(/^\uFEFF/, '');
+}
+
+/**
+ * 剥离 JSON 里的 // 行注释与 块注释，但不动字符串字面量里的 //。
+ * 剥离后再收拾残留的尾随逗号，否则 JSON.parse 仍会失败。
+ */
+export function stripJsonComments(src) {
+  const s = String(src);
+  let out = '';
+  let i = 0;
+  let inStr = false;
+  let quote = '';
+  let escaped = false;
+
+  while (i < s.length) {
+    const c = s[i];
+    const next = s[i + 1];
+
+    if (inStr) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === quote) inStr = false;
+      i++;
+      continue;
+    }
+
+    if (c === '"' || c === "'") {
+      inStr = true;
+      quote = c;
+      out += c;
+      i++;
+      continue;
+    }
+
+    if (c === '/' && next === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+
+    if (c === '/' && next === '*') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+
+    out += c;
+    i++;
+  }
+
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+
+function hexToBytes(hex) {
+  const n = hex.length >> 1;
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function hexToStr(hex) {
+  let s = '';
+  for (let i = 0; i < hex.length; i += 2) {
+    s += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  }
+  return s;
+}
+
+function padKey(s, n = 16) {
+  return s.length >= n ? s.slice(0, n) : s + '0'.repeat(n - s.length);
+}
+
+/**
+ * 解 2423 自解密格式：`$#key#$` 内嵌 key 与 iv，密文在中间。
+ * 布局（hex 索引）：[0,4)="$#" 的 hex，[4,sep)=key 的 hex，
+ * [sep, sep+4)="#$" 的 hex，[sep+4, len-26)=密文，末 26 字符=iv 的 hex。
+ * @param {string} raw
+ * @returns {Promise<string>} 明文 JSON 字符串
+ */
+export async function decrypt2423(raw) {
+  const s = String(raw).trim();
+  const sep = s.indexOf('2324');
+  if (!s.startsWith('2423') || sep < 0) {
+    throw new Error('不是 2423 格式：缺少 $#key#$ 标记');
+  }
+
+  const cipherHex = s.slice(sep + 4, s.length - 26);
+  const asStr = hexToStr(s).toLowerCase();
+  const keyStr = padKey(asStr.slice(2, sep >> 1));
+  const ivStr = padKey(asStr.slice(asStr.length - 13));
+
+  const subtle = webcrypto.subtle;
+  const key = await subtle.importKey(
+    'raw',
+    TEXT_ENCODER.encode(keyStr),
+    { name: 'AES-CBC' },
+    false,
+    ['decrypt']
+  );
+  const plain = await subtle.decrypt(
+    { name: 'AES-CBC', iv: TEXT_ENCODER.encode(ivStr) },
+    key,
+    hexToBytes(cipherHex)
+  );
+  return TEXT_DECODER.decode(plain);
+}
+
+function parseJsonObject(text, via) {
+  const v = JSON.parse(text);
+  if (!v || typeof v !== 'object') throw new Error('解析结果不是 JSON 对象');
+  return { config: v, via };
+}
+
+/**
+ * 拉取单个配置源，依次尝试：原文 → 剥注释 → 2423 解密。
+ * @param {string} url
+ * @param {Function} [fetchImpl]
+ * @returns {Promise<{config: object, via: string}>}
+ */
+export async function fetchConfig(url, fetchImpl = fetch) {
+  const attempts = [];
+  let body = null;
+
+  for (const ua of [UA_BROWSER, UA_OKHTTP]) {
+    try {
+      const res = await fetchImpl(url, {
+        headers: { 'User-Agent': ua },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      body = await res.text();
+      break;
+    } catch (e) {
+      attempts.push(`拉取(${ua.slice(0, 8)}): ${e.message}`);
+    }
+  }
+
+  if (body === null) {
+    throw new Error(`无法解析配置 ${url}: 全部拉取尝试失败 | ${attempts.join(' | ')}`);
+  }
+
+  const hadBom = body.charCodeAt(0) === 0xfeff;
+  const stripped = stripBom(body).trim();
+
+  try {
+    return parseJsonObject(stripped, hadBom ? 'bom' : 'raw');
+  } catch (e) {
+    attempts.push('raw: ' + e.message);
+  }
+
+  try {
+    return parseJsonObject(stripJsonComments(stripped), 'comments');
+  } catch (e) {
+    attempts.push('comments: ' + e.message);
+  }
+
+  if (stripped.startsWith('2423')) {
+    try {
+      return parseJsonObject(await decrypt2423(stripped), '2423');
+    } catch (e) {
+      attempts.push('2423: ' + e.message);
+    }
+  }
+
+  throw new Error(`无法解析配置 ${url}: ${attempts.join(' | ')}`);
 }
 
 function printHelp() {
