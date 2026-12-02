@@ -1039,6 +1039,66 @@ export function buildProbeTarget(site, cspOrigins) {
   return null;
 }
 
+/** 豆瓣 episodes_info 是否表示「正在连载」（只认 更新至X集） */
+export function isOngoing(info) {
+  return /^更新至第?\s*\d+\s*集$/i.test(String(info == null ? '' : info).trim());
+}
+
+const DOUBAN_HOT_URL =
+  'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%83%AD%E9%97%A8&sort=recommend&page_limit=20&page_start=0';
+const DOUBAN_NEW_URL =
+  'https://movie.douban.com/j/search_subjects?type=tv&tag=%E5%9B%BD%E4%BA%A7%E5%89%A7&sort=time&page_limit=20&page_start=0';
+
+/**
+ * 拉豆瓣「热门」+「国产剧按时间」两榜，合并去重。
+ * 单个榜单失败不影响另一个；全失败返回 ok=false（调用方走兜底）。
+ */
+export async function fetchDoubanHot(opts = {}) {
+  const { fetchImpl = fetch, timeoutMs = 12000 } = opts;
+  const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://movie.douban.com/' };
+  const subjects = [];
+  const seen = new Set();
+  let anyOk = false;
+
+  for (const url of [DOUBAN_HOT_URL, DOUBAN_NEW_URL]) {
+    try {
+      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs, headersOverride: headers });
+      if (!res || !res.ok) continue;
+      const body = await withTimeout(res.text(), timeoutMs);
+      const j = JSON.parse(body);
+      const list = Array.isArray(j && j.subjects) ? j.subjects : [];
+      if (!list.length) continue;
+      anyOk = true;
+      for (const s of list) {
+        const title = String((s && s.title) || '').trim();
+        if (!title || seen.has(title)) continue;
+        seen.add(title);
+        subjects.push({ title, info: String((s && s.episodes_info) || '') });
+      }
+    } catch {
+      /* 单榜失败跳过 */
+    }
+  }
+  return { ok: anyOk, subjects, source: 'douban' };
+}
+
+/** 从豆瓣片单里挑正在连载的前 N 部，作为热片搜索词 */
+export function buildHotList(subjects, n = 10) {
+  const out = [];
+  const seen = new Set();
+  for (const s of subjects || []) {
+    const title = String((s && (s.title || s.name)) || '').trim();
+    const info = String((s && (s.info || s.episodes_info)) || '');
+    if (!title || seen.has(title)) continue;
+    if (!isOngoing(info)) continue;
+    seen.add(title);
+    const m = info.match(/(\d+)\s*集/);
+    out.push({ title, ep: m ? Number(m[1]) : null });
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
 /**
  * 解析 vod_remarks 的剧集进度。电影类标记返回 ep=null，不参与剧集评分。
  * @returns {{ep: number|null, total: number|null, ongoing: boolean}}
@@ -1313,16 +1373,17 @@ export async function probePlayback(m3u8Url, opts = {}) {
  * fetchConfig 与 probeOne 共用，避免两处 UA 策略漂移。
  * @returns {Promise<{res: any|null, ua: string, ttfbMs: number, attempts: string[]}>}
  */
-async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000 } = {}) {
+async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000, headersOverride = null } = {}) {
   const started = Date.now();
   const attempts = [];
-  for (const ua of UA_LADDER) {
+  const ladder = headersOverride ? [''] : UA_LADDER; // 显式 headers 时不再套 UA 阶梯
+  for (const ua of ladder) {
     const t0 = Date.now();
     let res;
     try {
       res = await withTimeout(
         fetchImpl(url, {
-          headers: { 'User-Agent': ua },
+          headers: { ...(headersOverride || {}), ...(ua ? { 'User-Agent': ua } : {}) },
           signal: AbortSignal.timeout(timeoutMs),
         }),
         timeoutMs
