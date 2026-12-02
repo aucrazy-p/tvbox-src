@@ -120,3 +120,52 @@ test('renderReport 包含每个站点的实测数据与汇总', () => {
   assert.match(md, /120/);
   assert.match(md, /94/);
 });
+
+// ── T11: 报告含播放与热片列 ──────────────────────────────────
+
+test('renderReport 表格含吞吐、播放档位、热片覆盖、领先度、时效、总分列', () => {
+  const es = [{
+    key: 'a', name: 'A站', type: 0, domain: 'a.com', status: 200, ttfbMs: 150,
+    mbps: 3.2, playLevel: 'good', segOk: 3, segTotal: 3,
+    coverage: 0.8, leadScore: 0.9, freshnessScore: 0.7, hotHits: 8, score: 82.5,
+  }];
+  const md = renderReport(es, { total: 100, alive: 50, selected: 1 });
+  const header = md.split('\n').find((l) => l.startsWith('| #'));
+  for (const col of ['吞吐', '播放', '热片', '领先', '时效', '总分']) {
+    assert.ok(header.includes(col), '表头缺列: ' + col + ' | ' + header);
+  }
+  const row = md.split('\n').find((l) => l.includes('| 1 |'));
+  assert.ok(row.includes('3.2'), '行内应有吞吐值');
+  assert.ok(row.includes('82.5'), '行内应有总分');
+});
+
+test('renderReport 汇总含热片单、深度探测、播放达标、淘汰数', () => {
+  const md = renderReport([], {
+    hotSource: 'douban', hotList: ['剧1', '剧2'],
+    deepProbed: 40, playMeasured: 7, playable: 4, eliminated: 5,
+  });
+  assert.match(md, /热片单/);
+  assert.match(md, /豆瓣/);
+  assert.match(md, /深度探测/);
+  assert.match(md, /播放达标/);
+  assert.match(md, /硬淘汰/);
+  assert.ok(md.includes('剧1、剧2') || md.includes('剧1'));
+});
+
+test('renderReport 对无深度数据的条目显示未评估而非伪造 0 分', () => {
+  const md = renderReport([{ key: 'x', name: 'X', type: 3, domain: 'x.com', status: 200, ttfbMs: 100 }], {});
+  assert.match(md, /未评估|—/);
+});
+
+test('buildConfig 产物不含评分与播放内部字段', () => {
+  const cfg = buildConfig([{
+    key: 'a', name: 'A', type: 0, api: 'https://a.com/api', ext: '', jar: '',
+    ttfbMs: 100, mbps: 3, score: 82, coverage: 0.8, leadScore: 0.9,
+    freshnessScore: 0.7, segOk: 3, segTotal: 3, domain: 'a.com',
+  }], 'https://s.com/spider.jar');
+  const site = cfg.sites[0];
+  for (const f of ['mbps', 'score', 'coverage', 'leadScore', 'freshnessScore', 'segOk', 'segTotal', 'domain', 'ttfbMs']) {
+    assert.ok(!(f in site), '内部字段泄漏到 config: ' + f);
+  }
+  assert.equal(cfg.spider, 'https://s.com/spider.jar');
+});

@@ -1746,6 +1746,11 @@ export function renderReport(entries, stats = {}) {
     ['配置源数', stats.sources],
     ['站点总数', stats.sites],
     ['csp 提取成功', stats.cspResolved],
+    ['热片单来源', stats.hotSource === 'douban' ? '豆瓣' : stats.hotSource === 'fallback' ? '降级（采集站）' : undefined],
+    ['热片单', Array.isArray(stats.hotList) && stats.hotList.length ? stats.hotList.join('、') : undefined],
+    ['深度探测站点', stats.deepProbed],
+    ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
+    ['硬淘汰', stats.eliminated],
   ];
   for (const [k, v] of rows) {
     if (v !== undefined) lines.push(`- ${k}：${v}`);
@@ -1754,12 +1759,17 @@ export function renderReport(entries, stats = {}) {
   lines.push('');
   lines.push('## 入榜站点');
   lines.push('');
-  lines.push('| # | 站点 | 类型 | 源站 | HTTP | TTFB(ms) |');
-  lines.push('|---|---|---|---|---|---|');
+  lines.push('| # | 站点 | 类型 | 源站 | HTTP | TTFB(ms) | 吞吐(Mbps) | 播放 | 热片覆盖 | 领先度 | 时效 | 总分 |');
+  lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|');
 
+  const num = (v, digits = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : '未评估');
+  const levelText = { excellent: '优秀', good: '良好', pass: '及格', fail: '不可播' };
   entries.forEach((x, i) => {
+    const coverage = Number.isFinite(Number(x.coverage)) ? `${num(x.coverage)} (${x.hotHits ?? '-'}部)` : '未评估';
     lines.push(
-      `| ${i + 1} | ${x.name} | ${x.type} | ${x.domain || ''} | ${x.status || 0} | ${x.ttfbMs} |`
+      `| ${i + 1} | ${x.name} | ${x.type} | ${x.domain || ''} | ${x.status || 0} | ${x.ttfbMs ?? '-'} | ` +
+      `${x.mbps !== undefined ? num(x.mbps) : '未评估'} | ${levelText[x.playLevel] || (x.playLevel || '未评估')} | ` +
+      `${coverage} | ${num(x.leadScore)} | ${num(x.freshnessScore)} | ${x.score !== undefined ? num(x.score) : '未评估'} |`
     );
   });
 
