@@ -1040,6 +1040,76 @@ export function buildProbeTarget(site, cspOrigins) {
 }
 
 /**
+ * 解析 vod_remarks 的剧集进度。电影类标记返回 ep=null，不参与剧集评分。
+ * @returns {{ep: number|null, total: number|null, ongoing: boolean}}
+ */
+export function parseEpisodes(remarks) {
+  const s = String(remarks == null ? '' : remarks).trim();
+  if (!s) return { ep: null, total: null, ongoing: true };
+  const done = /完结|全集/.test(s) || /^全\s*\d+\s*集$/.test(s) || /^\d+\s*集全$/.test(s);
+  const m = s.match(/(?:更新至?|第)?\s*(\d{1,4})\s*集/);
+  const ep = m ? Number(m[1]) : null;
+  const totalM = s.match(/共\s*(\d{1,4})\s*集/);
+  const total = totalM ? Number(totalM[1]) : done && ep !== null ? ep : null;
+  if (ep === null && !done) return { ep: null, total: null, ongoing: true };
+  return { ep, total, ongoing: !done };
+}
+
+/** 从 vod_play_url 里取第一个 http(s) 播放地址（# 分段，$ 或 $$$ 分隔集名与地址） */
+export function extractFirstPlayUrl(raw) {
+  const s = String(raw == null ? '' : raw);
+  const parts = s.split(/[#$]+/);
+  for (const p of parts) {
+    const t = p.trim();
+    if (/^https?:\/\//i.test(t)) return t;
+  }
+  // 有些源把 URL 直接写进段里但前面带中文集名，上面按 $/# 拆已覆盖；
+  // 这里再兜底扫一次连续 http URL。
+  const m = s.match(/https?:\/\/[^\s#$]+/i);
+  return m ? m[0] : null;
+}
+
+/**
+ * 拉 CMS 站点的详情接口 ac=detail&pg=1，供播放测速与热片评分复用。
+ * 不抛错，任何失败都返回 {ok:false, list:[], error}。
+ * @param {string} api CMS api 根地址
+ * @param {{fetchImpl?: Function, timeoutMs?: number}} [opts]
+ */
+export async function fetchDetail(api, opts = {}) {
+  const { fetchImpl = fetch, timeoutMs = 12000 } = opts;
+  const url = String(api || '').trim() + (String(api || '').includes('?') ? '&ac=detail&pg=1' : '?ac=detail&pg=1');
+  try {
+    const { res, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
+    if (!res || !res.ok) {
+      return { ok: false, list: [], error: res ? `HTTP ${res.status}` : attempts.join('; ') || 'fetch failed' };
+    }
+    const body = await withTimeout(res.text(), timeoutMs);
+    let j;
+    try {
+      j = JSON.parse(body);
+    } catch {
+      return { ok: false, list: [], error: '返回不是 JSON' };
+    }
+    const rawList = Array.isArray(j && j.list) ? j.list : [];
+    const list = rawList.map((it) => {
+      const prog = parseEpisodes(it && it.vod_remarks);
+      return {
+        name: String((it && it.vod_name) || '').trim(),
+        time: String((it && it.vod_time) || ''),
+        remarks: String((it && it.vod_remarks) || ''),
+        ep: prog.ep,
+        total: prog.total,
+        ongoing: prog.ongoing,
+        m3u8: extractFirstPlayUrl(it && it.vod_play_url),
+      };
+    }).filter((x) => x.name);
+    return { ok: list.length > 0, list, error: list.length ? '' : 'list 为空' };
+  } catch (e) {
+    return { ok: false, list: [], error: String((e && e.message) || e) };
+  }
+}
+
+/**
  * 按 UA 阶梯发请求：okhttp → TVBox → 短浏览器。
  * 仅 401/403/406 才换下一个 UA；网络异常与其他状态码立即结束。
  * fetchConfig 与 probeOne 共用，避免两处 UA 策略漂移。
