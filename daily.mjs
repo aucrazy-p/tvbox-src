@@ -122,6 +122,24 @@ export function parseSourceListHtml(html) {
  * @param {Function} [fetchImpl] 便于测试注入
  * @returns {Promise<Array<{name: string, url: string}>>}
  */
+const MAX_SOURCE_PAGES = 10;
+
+/** 由列表页地址推出 AJAX 翻页接口地址（同源 /ajax/load） */
+function ajaxLoadUrl(base) {
+  try {
+    const u = new URL(base);
+    u.pathname = '/ajax/load';
+    u.search = '';
+    u.hash = '';
+    return u.href;
+  } catch {
+    return base.replace(/\/jsonlist[\s\S]*$/, '/ajax/load');
+  }
+}
+
+/** 等待一小段时间，避免翻页过猛触发风控；测试注入实现时默认不等 */
+const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+
 export async function fetchSourceList(runtime, fetchImpl = fetch) {
   const base = String(runtime?.source?.listUrl || DEFAULT_SOURCE_LIST_URL).trim();
   const endpoints = [base];
@@ -129,9 +147,21 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     endpoints.push(base + (base.includes('?') ? '&' : '?') + 'type=many');
   }
 
+  const loadUrl = ajaxLoadUrl(base);
+  const delayMs = Number(runtime?.source?.pageDelayMs ?? (fetchImpl === fetch ? 300 : 0));
   const rows = [];
   const failures = [];
+
   for (const u of endpoints) {
+    let type = 'one';
+    try {
+      type = new URL(u).searchParams.get('type') || 'one';
+    } catch {
+      /* 地址非法时按 one 处理，后面的请求会自然失败 */
+    }
+
+    // 第 1 页：HTML 直出
+    let firstOk = false;
     try {
       const res = await fetchImpl(u, {
         headers: { 'User-Agent': UA_BROWSER },
@@ -139,8 +169,53 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       rows.push(...parseSourceListHtml(await res.text()));
+      firstOk = true;
     } catch (e) {
       failures.push(`${u} -> ${e.message}`);
+    }
+
+    // 首页失败就不再翻该 tab；另一个 tab 照常处理
+    if (!firstOk) continue;
+
+    // 第 2 页起：POST /ajax/load，返回空串或解析不到即到末页
+    for (let paged = 2; paged <= MAX_SOURCE_PAGES; paged++) {
+      await sleep(delayMs);
+      const body = new URLSearchParams({
+        page: 'source',
+        type,
+        action: 'load',
+        paged: String(paged),
+        append: 'list-home',
+      }).toString();
+      try {
+        const res = await fetchImpl(loadUrl, {
+          method: 'POST',
+          headers: {
+            'User-Agent': UA_BROWSER,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Referer: base,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body,
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!res.ok) {
+          failures.push(`${loadUrl} p${paged} -> HTTP ${res.status}`);
+          continue;
+        }
+        const html = await res.text();
+        if (!String(html).trim()) break;
+        let got;
+        try {
+          got = parseSourceListHtml(html);
+        } catch {
+          break;
+        }
+        rows.push(...got);
+      } catch (e) {
+        failures.push(`${loadUrl} p${paged} -> ${e.message}`);
+        break;
+      }
     }
   }
 

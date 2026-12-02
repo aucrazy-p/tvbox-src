@@ -59,7 +59,8 @@ test('单仓页与多仓页都抓，合并去重', async () => {
     'https://example.com/many.json'
   );
   const hits = [];
-  const fake = async (u) => {
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') return { ok: true, status: 200, text: async () => '' };
     hits.push(u);
     return { ok: true, status: 200, text: async () => (u.includes('type=many') ? manyHtml : HTML) };
   };
@@ -81,10 +82,125 @@ test('一个分页挂掉不影响另一个分页的结果', async () => {
 
 test('已带 type 参数的地址不重复追加分页', async () => {
   const hits = [];
-  const fake = async (u) => {
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') return { ok: true, status: 200, text: async () => '' };
     hits.push(u);
     return { ok: true, status: 200, text: async () => HTML };
   };
   await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist?type=many' } }, fake);
   assert.deepEqual(hits, ['https://h.com/jsonlist?type=many']);
+});
+
+// ── T2: 源列表翻页 ────────────────────────────────────────────
+
+const sourceRow = (i, status = 0) =>
+  `<label>源${i}</label><input value="https://s${i}.example.com/c.json">` +
+  `<a data-status="${status}" data-speed="100"></a>`;
+
+const pageHtml = (from, count, bad = []) =>
+  Array.from({ length: count }, (_, k) => {
+    const i = from + k;
+    return sourceRow(i, bad.includes(i) ? 1 : 0);
+  }).join('');
+
+const fakePaged = (pageMap) => async (u, init) => {
+  if (init && init.method === 'POST') {
+    const paged = Number(new URLSearchParams(init.body).get('paged'));
+    const html = pageMap.get(paged) || '';
+    return { ok: true, status: 200, text: async () => html };
+  }
+  const many = u.includes('type=many');
+  return { ok: true, status: 200, text: async () => (many ? '' : pageMap.get(1) || '') };
+};
+
+test('翻页抓满 4 页：78 条里 6 条异常被筛掉，去重后 72 条', async () => {
+  const map = new Map([
+    [1, pageHtml(1, 20)],
+    [2, pageHtml(21, 20)],
+    [3, pageHtml(41, 20, [41, 42])],
+    [4, pageHtml(61, 18, [61, 62, 63, 64])],
+  ]);
+  const list = await fetchSourceList(
+    { source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } },
+    fakePaged(map)
+  );
+  assert.equal(list.length, 72);
+  assert.ok(list.every((x) => /^https:/.test(x.url)));
+});
+
+test('第 3 页返回空即停止，不死循环到上限', async () => {
+  const hits = [];
+  const map = new Map([[1, pageHtml(1, 20)], [2, pageHtml(21, 20)]]);
+  const fake = async (u, init) => {
+    hits.push(init && init.method === 'POST' ? 'POST' : 'GET');
+    return fakePaged(map)(u, init);
+  };
+  await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } }, fake);
+  assert.equal(hits.filter((x) => x === 'POST').length, 2, '应只翻 2 次');
+});
+
+test('第 2 页 HTTP 500 时保留第 1 页结果，不抛错', async () => {
+  const calls = [];
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') {
+      const p = Number(new URLSearchParams(init.body).get('paged'));
+      calls.push(p);
+      if (p === 2) return { ok: false, status: 500, text: async () => '' };
+      return { ok: true, status: 200, text: async () => '' };
+    }
+    return { ok: true, status: 200, text: async () => (u.includes('type=many') ? '' : pageHtml(1, 3)) };
+  };
+  const list = await fetchSourceList(
+    { source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } },
+    fake
+  );
+  assert.equal(list.length, 3);
+  assert.ok(calls.includes(2));
+});
+
+test('单仓整体失败时多仓结果仍可用', async () => {
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') return { ok: true, status: 200, text: async () => '' };
+    if (u.includes('type=many'))
+      return { ok: true, status: 200, text: async () => pageHtml(201, 4) };
+    return { ok: false, status: 503, text: async () => '' };
+  };
+  const list = await fetchSourceList(
+    { source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } },
+    fake
+  );
+  assert.equal(list.length, 4);
+});
+
+test('翻页 POST 参数带 type/action/paged/append', async () => {
+  const bodies = [];
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') {
+      bodies.push(new URLSearchParams(init.body));
+      return { ok: true, status: 200, text: async () => '' };
+    }
+    return { ok: true, status: 200, text: async () => (u.includes('type=many') ? pageHtml(201, 1) : pageHtml(1, 2)) };
+  };
+  await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } }, fake);
+  assert.equal(bodies.length, 2, '单仓与多仓各翻一页');
+  const one = bodies[0];
+  assert.equal(one.get('page'), 'source');
+  assert.equal(one.get('type'), 'one');
+  assert.equal(one.get('action'), 'load');
+  assert.equal(one.get('paged'), '2');
+  assert.equal(one.get('append'), 'list-home');
+  assert.equal(bodies[1].get('type'), 'many');
+});
+
+test('POST 地址为站点 /ajax/load', async () => {
+  const urls = [];
+  const fake = async (u, init) => {
+    if (init && init.method === 'POST') {
+      urls.push(u);
+      return { ok: true, status: 200, text: async () => '' };
+    }
+    return { ok: true, status: 200, text: async () => (u.includes('type=many') ? '' : pageHtml(1, 2)) };
+  };
+  await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist', pageDelayMs: 0 } }, fake);
+  assert.ok(urls.every((u) => u === 'https://h.com/ajax/load'), JSON.stringify(urls));
 });
