@@ -1,0 +1,36 @@
+{
+  "source": {
+    "extraUrls": [
+      { "name": "肥猫", "url": "https://6296.kstore.vip/facat.json" },
+      { "name": "老刘备", "url": "https://raw.liucn.cc/box/m.json" },
+      { "name": "饭太硬", "url": "http://www.xn--sss604efuw.net/tv" }
+    ],
+    "retries": 2,
+    "lastGoodDir": "out/last-good"
+  },
+  "output": { "topN": 66, "maxTtfbMs": 8000, "keepRuns": 30 },
+  "filter": { "blockedHosts": [], "suspiciousWarnOnly": true },
+  "probe": { "concurrency": 16, "timeoutMs": 8000, "budgetMs": 360000 },
+  "play": {
+    "enabled": true,
+    "deepProbeN": 40,
+    "hotListSize": 10,
+    "minMbps": 0.8,
+    "searchTimeoutMs": 10000,
+    "playbackTimeoutMs": 8000
+  },
+  "publish": {
+    "local": { "enabled": false, "dir": "" },
+    "sftp": {
+      "enabled": false,
+      "host": "",
+      "port": 22,
+      "user": "",
+      "auth": "key",
+      "keyPath": "",
+      "password": "",
+      "remoteDir": ""
+    }
+  },
+  "schedule": { "onCalendar": "*-*-* 06:00:00" }
+}
