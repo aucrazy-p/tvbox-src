@@ -65,7 +65,8 @@ install_code() {
   else
     say "runtime.json 已存在，保留不覆盖"
   fi
-  chmod +x "$APP_DIR/daily.mjs"
+  # 注意：不给 daily.mjs chmod +x —— 服务用 /usr/bin/node 运行，执行位只会造成
+  # git 权限位漂移（mode 100644→100755），下次 git pull 会被误判为本地修改挡合并。
 }
 
 # ── 3. systemd + 菜单 ────────────────────────────────────────────

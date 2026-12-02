@@ -24,6 +24,12 @@ test('install.sh 不覆盖已有 runtime.json', () => {
   assert.match(sh, /runtime\.json 已存在，保留不覆盖/);
 });
 
+test('install.sh 不 chmod daily.mjs（权限位漂移会挡 git pull，服务用 node 跑不需要执行位）', () => {
+  const sh = read('deploy/install.sh');
+  assert.doesNotMatch(sh, /chmod \+x ["$]?\$?APP_DIR\/daily\.mjs/, 'chmod daily.mjs 会造成 mode 漂移');
+  assert.match(sh, /chmod \+x "\$BIN"/, '菜单脚本仍需执行位');
+});
+
 test('install.sh 安装 systemd 单元并启用定时器', () => {
   const sh = read('deploy/install.sh');
   assert.match(sh, /systemctl enable tvbox\.timer/);
