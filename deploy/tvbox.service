@@ -1,0 +1,13 @@
+[Unit]
+Description=TVBox config aggregator (one-shot daily run)
+Documentation=https://github.com/aucrazy-p/tvbox-src
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tvbox
+ExecStart=/usr/bin/node /opt/tvbox/daily.mjs
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal

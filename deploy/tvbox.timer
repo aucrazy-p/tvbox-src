@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily TVBox config refresh
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=tvbox.service
+
+[Install]
+WantedBy=timers.target

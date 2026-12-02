@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# tvbox · 管理菜单
+# 无参数进交互菜单；带参数走命令式，供脚本调用。
+
+set -uo pipefail
+
+APP_DIR="/opt/tvbox"
+CFG="$APP_DIR/runtime.json"
+SERVICE="tvbox.service"
+TIMER="tvbox.timer"
+
+C_OK=$(printf '\033[32m'); C_NO=$(printf '\033[31m'); C_DIM=$(printf '\033[2m'); C_0=$(printf '\033[0m')
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then :; else C_OK=""; C_NO=""; C_DIM=""; C_0=""; fi
+
+need_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "需要 root 权限，请用 sudo tvbox $*" >&2
+    exit 1
+  fi
+}
+
+json_get() {
+  [ -f "$CFG" ] || return 0
+  node -e '
+    const fs=require("fs");
+    let v; try { v=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); } catch { process.exit(0); }
+    for (const k of process.argv[2].split(".")) v = (v==null?undefined:v[k]);
+    if (v===undefined||v===null) process.exit(0);
+    console.log(typeof v==="object" ? JSON.stringify(v) : String(v));
+  ' "$CFG" "$1"
+}
+
+json_set() {
+  node -e '
+    const fs=require("fs");
+    const [p,path,val]=process.argv.slice(1);
+    const c=JSON.parse(fs.readFileSync(p,"utf8"));
+    const ks=path.split(".");
+    let o=c;
+    for (let i=0;i<ks.length-1;i++){ o[ks[i]]=o[ks[i]]||{}; o=o[ks[i]]; }
+    let v=val;
+    if (v==="true") v=true; else if (v==="false") v=false;
+    else if (/^-?\d+$/.test(v)) v=Number(v);
+    o[ks[ks.length-1]]=v;
+    fs.writeFileSync(p, JSON.stringify(c,null,2)+"\n");
+  ' "$CFG" "$1" "$2"
+}
+
+print_paths() {
+  local dir="${1:-$(json_get publish.local.dir)}"
+  local url="${2:-}"
+  echo "  发布目录（web 根目录）  $dir"
+  echo "  JSON 文件完整路径      $dir/config.json"
+  if [ -n "$url" ]; then
+    echo "  FongMi 填写地址        $url"
+  else
+    echo "  FongMi 填写地址        https://<你的域名>/config.json"
+  fi
+  echo "  1Panel 建站网站目录     $dir"
+}
+
+timer_state() {
+  if systemctl is-active --quiet "$TIMER" 2>/dev/null; then echo "已启用"; else echo "未启用"; fi
+}
+
+next_run() {
+  systemctl list-timers "$TIMER" --no-pager 2>/dev/null | awk 'NR==2 {print $1" "$2" "$3}' | sed 's/ *$//'
+}
+
+last_result() {
+  journalctl -u "$SERVICE" -n 40 --no-pager 2>/dev/null | grep -E "^.*完成，产物目录|失败:" | tail -1 | sed 's/^.*: //'
+}
+
+cmd_status() {
+  local dir; dir="$(json_get publish.local.dir)"
+  local sftp_on; sftp_on="$(json_get publish.sftp.enabled)"
+
+  echo "定时     $(timer_state)   下次 $(next_run)"
+  echo "发布     本机 ${dir:-未配置}"
+  if [ "$sftp_on" = "true" ]; then
+    echo "         SFTP $(json_get publish.sftp.user)@$(json_get publish.sftp.host):$(json_get publish.sftp.port)$(json_get publish.sftp.remoteDir)"
+  else
+    echo "         SFTP 未启用"
+  fi
+  echo
+  print_paths "$dir"
+  echo
+  if [ -n "$dir" ] && [ -f "$dir/config.json" ]; then
+    local n; n=$(node -e 'const c=require(process.argv[1]); console.log((c.sites||[]).length)' "$dir/config.json" 2>/dev/null || echo "?")
+    echo "  产物状态          $(date -r "$dir/config.json" '+%F %T')   ${n} 个站点   $(stat -c%s "$dir/config.json") 字节"
+  else
+    echo "  产物状态          尚未生成（先跑一次 tvbox run）"
+  fi
+}
+
+cmd_run() {
+  need_root run
+  echo "立即运行一次（前台，实时输出）…"
+  systemctl start "$SERVICE"
+  journalctl -u "$SERVICE" -f --no-pager -n 0 &
+  local pid=$!
+  while systemctl is-active --quiet "$SERVICE"; do sleep 1; done
+  kill "$pid" 2>/dev/null || true
+  echo "运行结束。结果见 tvbox status"
+}
+
+cmd_start() {
+  need_root start
+  systemctl enable --now "$TIMER"
+  echo "定时器已启用，下次 $(next_run)"
+}
+
+cmd_stop() {
+  need_root stop
+  systemctl disable --now "$TIMER"
+  echo "定时器已停用。已发布的 config.json 不受影响。"
+}
+
+cmd_logs() {
+  local follow="${1:-}"
+  if [ "$follow" = "-f" ]; then
+    journalctl -u "$SERVICE" -f --no-pager
+  else
+    journalctl -u "$SERVICE" -n 200 --no-pager
+  fi
+}
+
+cmd_config() {
+  need_root config
+  local editor="${EDITOR:-nano}"
+  command -v "$editor" >/dev/null 2>&1 || editor=vi
+  "$editor" "$CFG"
+  echo "已保存。若改了定时时间，执行 tvbox reload 生效。"
+}
+
+cmd_reload() {
+  need_root reload
+  local cal; cal="$(json_get schedule.onCalendar)"
+  [ -n "$cal" ] && sed -i "s|^OnCalendar=.*|OnCalendar=$cal|" /etc/systemd/system/"$TIMER"
+  systemctl daemon-reload
+  systemctl restart "$TIMER"
+  echo "已重载，下次 $(next_run)"
+}
+
+cmd_publish() {
+  need_root publish
+  echo "当前：本机 $(json_get publish.local.enabled)   SFTP $(json_get publish.sftp.enabled)"
+  echo "  1) 本机目录"
+  echo "  2) SFTP 远端"
+  echo "  3) 两者同时"
+  echo "  0) 返回"
+  read -rp "选择 > " c
+  case "$c" in
+    1) json_set publish.local.enabled true; json_set publish.sftp.enabled false ;;
+    2) json_set publish.local.enabled false; json_set publish.sftp.enabled true ;;
+    3) json_set publish.local.enabled true; json_set publish.sftp.enabled true ;;
+    *) return 0 ;;
+  esac
+
+  if [ "$(json_get publish.sftp.enabled)" = "true" ]; then
+    read -rp "  SFTP 主机地址 > " host; [ -n "$host" ] && json_set publish.sftp.host "$host"
+    read -rp "  端口（默认 $(json_get publish.sftp.port)）> " port; [ -n "$port" ] && json_set publish.sftp.port "$port"
+    read -rp "  用户名 > " user; [ -n "$user" ] && json_set publish.sftp.user "$user"
+    read -rp "  认证方式 1)密钥 2)密码 [1] > " auth
+    if [ "$auth" = "2" ]; then
+      json_set publish.sftp.auth password
+      read -rsp "  密码 > " pass; echo; [ -n "$pass" ] && json_set publish.sftp.password "$pass"
+    else
+      json_set publish.sftp.auth key
+      local kp; kp="$(json_get publish.sftp.keyPath)"
+      read -rp "  私钥路径（默认 $kp）> " kp2; [ -n "$kp2" ] && json_set publish.sftp.keyPath "$kp2"
+      kp="$(json_get publish.sftp.keyPath)"
+      if [ ! -f "$kp" ]; then
+        echo "  私钥文件不存在：$kp"
+        echo "  请粘贴私钥内容（以 END 单独一行结束）："
+        local tmp; tmp="$(mktemp)"
+        while IFS= read -r line; do [ "$line" = "END" ] && break; printf '%s\n' "$line" >> "$tmp"; done
+        mkdir -p "$(dirname "$kp")"; mv "$tmp" "$kp"; chmod 600 "$kp"
+        echo "  已写入 $kp"
+      fi
+    fi
+    read -rp "  远端目录（默认 $(json_get publish.sftp.remoteDir)）> " rd; [ -n "$rd" ] && json_set publish.sftp.remoteDir "$rd"
+    read -rp "  立即测试连接？[Y/n] > " t
+    [ "$t" != "n" ] && cmd_test
+  fi
+  echo "已保存到 $CFG"
+}
+
+cmd_test() {
+  local dir; dir="$(json_get publish.local.dir)"
+  echo "== 本机发布目录 =="
+  if [ -n "$dir" ]; then
+    mkdir -p "$dir" 2>/dev/null && touch "$dir/.tvbox_write_test" 2>/dev/null \
+      && { echo "  ${C_OK}可写${C_0} $dir"; rm -f "$dir/.tvbox_write_test"; } \
+      || echo "  ${C_NO}不可写${C_0} $dir（检查目录权限）"
+  else
+    echo "  未配置"
+  fi
+
+  echo "== SFTP =="
+  if [ "$(json_get publish.sftp.enabled)" != "true" ]; then
+    echo "  未启用"
+    return 0
+  fi
+  local host port user kp
+  host="$(json_get publish.sftp.host)"; port="$(json_get publish.sftp.port)"
+  user="$(json_get publish.sftp.user)"; kp="$(json_get publish.sftp.keyPath)"
+  if [ -z "$host" ] || [ -z "$user" ]; then echo "  ${C_NO}主机或用户名为空${C_0}"; return 1; fi
+  if [ "$(json_get publish.sftp.auth)" = "key" ] && [ ! -f "$kp" ]; then
+    echo "  ${C_NO}私钥不存在${C_0} $kp"; return 1
+  fi
+  if command -v sftp >/dev/null 2>&1; then
+    if timeout 20 sftp -i "$kp" -P "$port" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+        -b - "$user@$host" <<<"pwd" >/dev/null 2>&1; then
+      echo "  ${C_OK}连接成功${C_0} $user@$host:$port"
+    else
+      echo "  ${C_NO}连接失败${C_0} 检查网络 / 认证 / 私钥权限（应为 600）"
+    fi
+  else
+    echo "  ${C_NO}缺少 sftp 客户端${C_0} 执行：apt install openssh-client"
+  fi
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  exec "$APP_DIR/uninstall.sh"
+}
+
+menu() {
+  while true; do
+    clear 2>/dev/null || true
+    local dir; dir="$(json_get publish.local.dir)"
+    echo "  TVBox 配置聚合 · 管理菜单"
+    echo "  ──────────────────────────────────────────"
+    echo "  定时     $(timer_state)        下次 $(next_run)"
+    echo "  发布     本机 ${dir:-未配置}"
+    echo "           SFTP $(json_get publish.sftp.enabled)"
+    echo
+    echo "  1) 详细状态            5) 查看日志"
+    echo "  2) 立即运行一次        6) 配置发布目标"
+    echo "  3) 启动定时器          7) 测试发布连接"
+    echo "  4) 停止定时器          8) 卸载"
+    echo "                         0) 退出"
+    echo
+    read -rp "  选择 > " c
+    echo
+    case "$c" in
+      1) cmd_status ;;
+      2) cmd_run ;;
+      3) cmd_start ;;
+      4) cmd_stop ;;
+      5) cmd_logs ;;
+      6) cmd_publish ;;
+      7) cmd_test ;;
+      8) read -rp "  确认卸载？[y/N] > " y; [ "$y" = "y" ] && cmd_uninstall ;;
+      0) exit 0 ;;
+      *) echo "  无效选择" ;;
+    esac
+    echo
+    read -rp "  回车继续…" _
+  done
+}
+
+case "${1:-}" in
+  status)     cmd_status ;;
+  run)        cmd_run ;;
+  start)      cmd_start ;;
+  stop)       cmd_stop ;;
+  logs)       shift; cmd_logs "${1:-}" ;;
+  config)     cmd_config ;;
+  reload)     cmd_reload ;;
+  publish)    cmd_publish ;;
+  test)       cmd_test ;;
+  uninstall)  cmd_uninstall ;;
+  paths)      print_paths ;;
+  ""|menu)
+    if [ -t 0 ]; then menu; else cmd_status; fi ;;
+  -h|--help)
+    echo "用法: tvbox [status|run|start|stop|logs [-f]|config|reload|publish|test|uninstall|paths]"
+    echo "      不带参数进入交互菜单" ;;
+  *) echo "未知命令: $1" >&2; exit 1 ;;
+esac

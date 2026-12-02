@@ -22,6 +22,14 @@
     "timeoutMs": 8000,
     "budgetMs": 360000
   },
+  "play": {
+    "enabled": true,
+    "deepProbeN": 40,
+    "hotListSize": 10,
+    "minMbps": 0.8,
+    "searchTimeoutMs": 10000,
+    "playbackTimeoutMs": 8000
+  },
   "publish": {
     "local": {
       "enabled": true,
