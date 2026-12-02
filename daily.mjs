@@ -1100,6 +1100,104 @@ export function buildHotList(subjects, n = 10) {
 }
 
 /**
+ * 在单个 CMS 站搜索一部热片，精确匹配片名。
+ * 返回 {hit, time, ep, ongoing, error}，不抛错。
+ */
+export async function searchOne(api, title, opts = {}) {
+  const { fetchImpl = fetch, timeoutMs = 10000 } = opts;
+  const base = String(api || '').trim();
+  const url = base + (base.includes('?') ? '&' : '?') + 'ac=detail&wd=' + encodeURIComponent(title);
+  const empty = { title: String(title || ''), hit: false, time: '', ep: null, ongoing: true, error: '' };
+  try {
+    const { res, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
+    if (!res || !res.ok) {
+      return { ...empty, error: res ? `HTTP ${res.status}` : attempts.join('; ') || 'fetch failed' };
+    }
+    const body = await withTimeout(res.text(), timeoutMs);
+    let j;
+    try {
+      j = JSON.parse(body);
+    } catch {
+      return { ...empty, error: '返回不是 JSON' };
+    }
+    const list = Array.isArray(j && j.list) ? j.list : [];
+    const hit = list.find((x) => String((x && x.vod_name) || '').trim() === String(title).trim());
+    if (!hit) return empty;
+    const prog = parseEpisodes(hit.vod_remarks);
+    return {
+      title: String(title || ''),
+      hit: true,
+      time: String(hit.vod_time || ''),
+      ep: prog.ep,
+      ongoing: prog.ongoing,
+      error: '',
+    };
+  } catch (e) {
+    return { ...empty, error: String((e && e.message) || e) };
+  }
+}
+
+/**
+ * 对每个站的搜索结果算内容分。返回 Map<key, score>。
+ * 集数领先度 = 本站集数 / 全网同片最大集数（防刷按 1.0 截断）；
+ * 时效分按 vod_time 距今小时数递减；完结片只计覆盖不计时效与集数。
+ * @param {Array<{key: string, searches: Array}>} all
+ * @param {{nowMs?: number, total?: number, freshHours?: number[]}} [opts]
+ */
+export function scoreHotSearch(all, opts = {}) {
+  const { nowMs = Date.now(), total = 10 } = opts;
+  const out = new Map();
+
+  // 先算全网每部剧的最大集数
+  const bestEp = new Map();
+  for (const row of all || []) {
+    for (const s of row.searches || []) {
+      if (!s || !s.hit || !s.ongoing || s.ep == null) continue;
+      const t = String(s.title || '');
+      if (!t) continue;
+      bestEp.set(t, Math.max(bestEp.get(t) || 0, s.ep));
+    }
+  }
+
+  const freshScore = (time) => {
+    const t = Date.parse(String(time || '').replace(/-/g, '/'));
+    if (!Number.isFinite(t) || t > nowMs) return 0;
+    const hours = (nowMs - t) / 3600000;
+    if (hours <= 6) return 1;
+    if (hours <= 24) return 0.7;
+    if (hours <= 72) return 0.4;
+    return 0.1;
+  };
+
+  for (const row of all || []) {
+    const searches = (row.searches || []).filter((s) => s && s.hit);
+    const hits = searches.length;
+    const coverage = total > 0 ? Number((hits / total).toFixed(4)) : 0;
+    let freshSum = 0;
+    let freshCount = 0;
+    let leadSum = 0;
+    let leadCount = 0;
+    for (const s of searches) {
+      if (!s.ongoing) continue; // 完结片不参与时效与集数
+      freshSum += freshScore(s.time);
+      freshCount++;
+      if (s.ep != null && bestEp.get(s.title)) {
+        leadSum += Math.min(1, s.ep / bestEp.get(s.title));
+        leadCount++;
+      }
+    }
+    out.set(row.key, {
+      coverage,
+      hits,
+      freshnessScore: freshCount ? Number((freshSum / freshCount).toFixed(4)) : 0,
+      leadScore: leadCount ? Number((leadSum / leadCount).toFixed(4)) : 0,
+      evaluated: freshCount > 0,
+    });
+  }
+  return out;
+}
+
+/**
  * 解析 vod_remarks 的剧集进度。电影类标记返回 ep=null，不参与剧集评分。
  * @returns {{ep: number|null, total: number|null, ongoing: boolean}}
  */
