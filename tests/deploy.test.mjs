@@ -30,6 +30,23 @@ test('install.sh 安装 systemd 单元并启用定时器', () => {
   assert.match(sh, /etc\/systemd\/system\/tvbox\.service/);
 });
 
+test('install.sh 探测 1Panel 站点目录作为发布目录（2026-12-02 用户站点路径教训）', () => {
+  const sh = read('deploy/install.sh');
+  assert.match(sh, /\/opt\/1panel\/www\/sites/);
+  assert.match(sh, /name index/, '应找 sites/<站>/index 目录');
+  assert.match(sh, /发布目录已设为/);
+});
+
+test('菜单 cmd_publish 支持 FTP 目标，cmd_test 有 FTP 连通测试', () => {
+  const sh = read('deploy/tvbox');
+  assert.match(sh, /publish\.ftp\.enabled/, '应有 FTP 启用开关写入');
+  assert.match(sh, /publish\.ftp\.host/, '应有 FTP 主机交互采集');
+  assert.match(sh, /publish\.ftp\.secure/, '应有 TLS 开关');
+  assert.match(sh, /--list-only/, 'cmd_test 应用 curl 列目录测连通');
+  assert.match(sh, /-K/, 'cmd_test 凭据应走 stdin 配置');
+  assert.doesNotMatch(sh, /两者同时/, '旧三选项文案应已替换');
+});
+
 test('systemd service 用 oneshot + 超时，timer 有 Persistent', () => {
   const svc = read('deploy/tvbox.service');
   const timer = read('deploy/tvbox.timer');

@@ -60,6 +60,16 @@ install_code() {
 
   if [ ! -f "$APP_DIR/runtime.json" ]; then
     cp "$APP_DIR/runtime.example.json" "$APP_DIR/runtime.json"
+    # 1Panel 用户：站点根目录（唯一时）直接作为发布目录，之后无需手动拷贝
+    local panel_site sites
+    if [ -d /opt/1panel/www/sites ]; then
+      sites=$(find /opt/1panel/www/sites -mindepth 2 -maxdepth 2 -type d -name index 2>/dev/null || true)
+      if [ "$(printf '%s' "$sites" | grep -c .)" -eq 1 ]; then
+        panel_site="$sites"
+        sed -i "s#\"dir\": \"/www/wwwroot/tvbox\"#\"dir\": \"${panel_site}\"#" "$APP_DIR/runtime.json"
+        say "检测到 1Panel 站点目录，发布目录已设为 $panel_site"
+      fi
+    fi
     say "已生成 runtime.json（来自示例配置）"
   else
     say "runtime.json 已存在，保留不覆盖"

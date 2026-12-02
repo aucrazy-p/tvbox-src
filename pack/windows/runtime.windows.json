@@ -30,6 +30,15 @@
       "keyPath": "",
       "password": "",
       "remoteDir": ""
+    },
+    "ftp": {
+      "enabled": false,
+      "host": "",
+      "port": 21,
+      "user": "",
+      "password": "",
+      "remoteDir": "",
+      "secure": true
     }
   },
   "schedule": { "onCalendar": "*-*-* 06:00:00" }

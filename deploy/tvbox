@@ -148,13 +148,17 @@ cmd_publish() {
   echo "当前：本机 $(json_get publish.local.enabled)   SFTP $(json_get publish.sftp.enabled)"
   echo "  1) 本机目录"
   echo "  2) SFTP 远端"
-  echo "  3) 两者同时"
+  echo "  3) FTP 远端（Serv-U 等面板主机）"
+  echo "  4) 本机 + SFTP"
+  echo "  5) 本机 + FTP"
   echo "  0) 返回"
   read -rp "选择 > " c
   case "$c" in
-    1) json_set publish.local.enabled true; json_set publish.sftp.enabled false ;;
-    2) json_set publish.local.enabled false; json_set publish.sftp.enabled true ;;
-    3) json_set publish.local.enabled true; json_set publish.sftp.enabled true ;;
+    1) json_set publish.local.enabled true;  json_set publish.sftp.enabled false; json_set publish.ftp.enabled false ;;
+    2) json_set publish.local.enabled false; json_set publish.sftp.enabled true;  json_set publish.ftp.enabled false ;;
+    3) json_set publish.local.enabled false; json_set publish.sftp.enabled false; json_set publish.ftp.enabled true ;;
+    4) json_set publish.local.enabled true;  json_set publish.sftp.enabled true;  json_set publish.ftp.enabled false ;;
+    5) json_set publish.local.enabled true;  json_set publish.sftp.enabled false; json_set publish.ftp.enabled true ;;
     *) return 0 ;;
   esac
 
@@ -184,6 +188,18 @@ cmd_publish() {
     read -rp "  立即测试连接？[Y/n] > " t
     [ "$t" != "n" ] && cmd_test
   fi
+
+  if [ "$(json_get publish.ftp.enabled)" = "true" ]; then
+    read -rp "  FTP 主机地址 > " fhost; [ -n "$fhost" ] && json_set publish.ftp.host "$fhost"
+    read -rp "  端口（默认 $(json_get publish.ftp.port)）> " fport; [ -n "$fport" ] && json_set publish.ftp.port "$fport"
+    read -rp "  用户名 > " fuser; [ -n "$fuser" ] && json_set publish.ftp.user "$fuser"
+    read -rsp "  密码 > " fpass; echo; [ -n "$fpass" ] && json_set publish.ftp.password "$fpass"
+    read -rp "  远端目录（默认 $(json_get publish.ftp.remoteDir)）> " fdir; [ -n "$fdir" ] && json_set publish.ftp.remoteDir "$fdir"
+    read -rp "  要求 TLS/FTPS（服务器支持就保持 Y）[Y/n] > " fsec
+    if [ "$fsec" = "n" ] || [ "$fsec" = "N" ]; then json_set publish.ftp.secure false; else json_set publish.ftp.secure true; fi
+    read -rp "  立即测试连接？[Y/n] > " t
+    [ "$t" != "n" ] && cmd_test
+  fi
   echo "已保存到 $CFG"
 }
 
@@ -201,24 +217,44 @@ cmd_test() {
   echo "== SFTP =="
   if [ "$(json_get publish.sftp.enabled)" != "true" ]; then
     echo "  未启用"
-    return 0
-  fi
-  local host port user kp
-  host="$(json_get publish.sftp.host)"; port="$(json_get publish.sftp.port)"
-  user="$(json_get publish.sftp.user)"; kp="$(json_get publish.sftp.keyPath)"
-  if [ -z "$host" ] || [ -z "$user" ]; then echo "  ${C_NO}主机或用户名为空${C_0}"; return 1; fi
-  if [ "$(json_get publish.sftp.auth)" = "key" ] && [ ! -f "$kp" ]; then
-    echo "  ${C_NO}私钥不存在${C_0} $kp"; return 1
-  fi
-  if command -v sftp >/dev/null 2>&1; then
-    if timeout 20 sftp -i "$kp" -P "$port" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+  else
+    local host port user kp
+    host="$(json_get publish.sftp.host)"; port="$(json_get publish.sftp.port)"
+    user="$(json_get publish.sftp.user)"; kp="$(json_get publish.sftp.keyPath)"
+    if [ -z "$host" ] || [ -z "$user" ]; then echo "  ${C_NO}主机或用户名为空${C_0}"
+    elif [ "$(json_get publish.sftp.auth)" = "key" ] && [ ! -f "$kp" ]; then
+      echo "  ${C_NO}私钥不存在${C_0} $kp"
+    elif ! command -v sftp >/dev/null 2>&1; then
+      echo "  ${C_NO}缺少 sftp 客户端${C_0} 执行：apt install openssh-client"
+    elif timeout 20 sftp -i "$kp" -P "$port" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
         -b - "$user@$host" <<<"pwd" >/dev/null 2>&1; then
       echo "  ${C_OK}连接成功${C_0} $user@$host:$port"
     else
       echo "  ${C_NO}连接失败${C_0} 检查网络 / 认证 / 私钥权限（应为 600）"
     fi
+  fi
+
+  echo "== FTP =="
+  if [ "$(json_get publish.ftp.enabled)" != "true" ]; then
+    echo "  未启用"
+    return 0
+  fi
+  local fhost fport fuser fpass fcfg fpass_esc
+  fhost="$(json_get publish.ftp.host)"; fport="$(json_get publish.ftp.port)"
+  fuser="$(json_get publish.ftp.user)"; fpass="$(json_get publish.ftp.password)"
+  if [ -z "$fhost" ] || [ -z "$fuser" ]; then echo "  ${C_NO}主机或用户名为空${C_0}"; return 1; fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "  ${C_NO}缺少 curl${C_0} 执行：apt install curl"
+    return 1
+  fi
+  # 密码进 curl stdin 配置（同 daily.mjs publishFtp），不进命令行
+  fpass_esc="${fpass//\\/\\\\}"; fpass_esc="${fpass_esc//\"/\\\"}"
+  fcfg="user = \"$fuser:$fpass_esc\""$'\n'"connect-timeout = 10"$'\n'"max-time = 20"
+  [ "$(json_get publish.ftp.secure)" != "false" ] && fcfg="$fcfg"$'\n'"ssl-reqd"
+  if timeout 25 curl -sS -K - --list-only "ftp://$fhost:$fport/" <<<"$fcfg" >/dev/null 2>&1; then
+    echo "  ${C_OK}连接成功${C_0} $fuser@$fhost:$fport"
   else
-    echo "  ${C_NO}缺少 sftp 客户端${C_0} 执行：apt install openssh-client"
+    echo "  ${C_NO}连接失败${C_0} 检查协议（FTP/FTPS）/ 账号密码 / 服务器白名单"
   fi
 }
 

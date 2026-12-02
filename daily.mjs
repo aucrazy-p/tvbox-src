@@ -64,6 +64,15 @@ export const DEFAULTS = {
       password: '',
       remoteDir: '/tvbox',
     },
+    ftp: {
+      enabled: false,
+      host: '',
+      port: 21,
+      user: '',
+      password: '',
+      remoteDir: '/tvbox',
+      secure: true,
+    },
   },
   schedule: { onCalendar: '*-*-* 06:00:00' },
 };
@@ -2187,12 +2196,114 @@ export async function publishSftp(cfg, files, opts = {}) {
   });
 }
 
+const FTP_TIMEOUT_MS = 60000;
+
+/**
+ * 用系统 curl 上传到 FTP/FTPS 服务器（Serv-U 等面板主机常见）。
+ * 凭据走 curl 的 -K -（stdin 配置），不进命令行、ps 里看不到。
+ * 上传失败不抛错，返回 {ok:false, error} —— 由调用方决定是否影响退出码。
+ *
+ * @param {object} cfg publish.ftp {enabled,host,port,user,password,remoteDir,secure}
+ * @param {Record<string, string>} files
+ * @param {{spawnImpl?: Function}} [opts]
+ * @returns {Promise<{ok: boolean, skipped?: boolean, error?: string}>}
+ */
+export async function publishFtp(cfg, files, opts = {}) {
+  const { spawnImpl = spawn } = opts;
+
+  if (!cfg || !cfg.enabled) return { ok: true, skipped: true };
+  if (!cfg.host || !cfg.user) {
+    return { ok: false, error: 'FTP 主机或用户名未配置' };
+  }
+
+  const port = String(cfg.port || 21);
+  const remoteDir = String(cfg.remoteDir || '/').replace(/\/+$/, '') || '/';
+
+  // curl 配置文件语法：user = "u:p"，引号与反斜杠需转义
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const configText = [
+    `user = "${esc(cfg.user)}:${esc(cfg.password || '')}"`,
+    'ftp-create-dirs',
+    'connect-timeout = 15',
+    'max-time = 60',
+    ...(cfg.secure !== false ? ['ssl-reqd'] : []),
+    '',
+  ].join('\n');
+
+  // 产物落临时目录再逐个 -T 上传
+  const tmpDir = join(tmpdir(), `tvbox-ftppub-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(tmpDir, name), content);
+  }
+
+  const uploadOne = (name) =>
+    new Promise((resolve) => {
+      const url = `ftp://${cfg.host}:${port}${remoteDir === '/' ? '/' : remoteDir}/${name}`;
+      const args = ['-sS', '-K', '-', '-T', join(tmpDir, name), url];
+
+      let stderr = '';
+      let settled = false;
+      const done = (r) => {
+        if (!settled) {
+          settled = true;
+          resolve(r);
+        }
+      };
+
+      let child;
+      try {
+        child = spawnImpl('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      } catch (e) {
+        return done({ ok: false, error: `无法启动 curl: ${e.message}` });
+      }
+
+      if (child.stderr && child.stderr.on) {
+        child.stderr.on('data', (d) => {
+          stderr += String(d);
+        });
+      }
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill && child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        done({ ok: false, error: `FTP 上传超时（${FTP_TIMEOUT_MS}ms）: ${name}` });
+      }, FTP_TIMEOUT_MS);
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) done({ ok: true });
+        else done({ ok: false, error: `curl 退出码 ${code}: ${stderr.trim().slice(0, 300)}` });
+      });
+
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        done({ ok: false, error: `curl 执行失败: ${e.message}` });
+      });
+
+      try {
+        child.stdin.end(configText);
+      } catch {
+        /* 进程可能已退出 */
+      }
+    });
+
+  for (const name of Object.keys(files)) {
+    const r = await uploadOne(name);
+    if (!r.ok) return r;
+  }
+  return { ok: true };
+}
+
 /**
  * 按 runtime 发布到所有启用目标。
- * 本机目录失败才算整体失败；SFTP 失败只记录，不阻断。
+ * 本机目录失败才算整体失败；SFTP / FTP 失败只记录，不阻断。
  */
 export async function publish(runtime, files, opts = {}) {
-  const result = { local: null, sftp: null, ok: true };
+  const result = { local: null, sftp: null, ftp: null, ok: true };
 
   if (runtime?.publish?.local?.enabled) {
     try {
@@ -2206,6 +2317,10 @@ export async function publish(runtime, files, opts = {}) {
 
   if (runtime?.publish?.sftp?.enabled) {
     result.sftp = await publishSftp(runtime.publish.sftp, files, opts);
+  }
+
+  if (runtime?.publish?.ftp?.enabled) {
+    result.ftp = await publishFtp(runtime.publish.ftp, files, opts);
   }
 
   return result;

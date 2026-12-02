@@ -54,6 +54,15 @@
       "keyPath": "/opt/tvbox/id_ed25519",
       "password": "",
       "remoteDir": "/tvbox"
+    },
+    "ftp": {
+      "enabled": false,
+      "host": "",
+      "port": 21,
+      "user": "",
+      "password": "",
+      "remoteDir": "/tvbox",
+      "secure": true
     }
   },
   "schedule": {
