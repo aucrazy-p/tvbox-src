@@ -13,7 +13,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 // ─────────────────── CRC32 ───────────────────
 
@@ -106,6 +106,8 @@ export function makeZip(entries) {
 
 /**
  * 组装免安装包 zip。
+ * 包内带顶层目录 tvbox-src-windows-v<版本>/（对应 spec §5.1）；
+ * run.bat 打包时归一为 CRLF 行尾（cmd 多行块解析安全）。
  * @param {object} opts
  * @param {string} opts.nodeExePath  已校验的 node.exe 路径（必填）
  * @param {string} opts.rootDir      仓库根（取 daily.mjs 与 pack/windows/*）
@@ -114,12 +116,15 @@ export function makeZip(entries) {
  */
 export async function buildPackage({ nodeExePath, rootDir, outZip }) {
   const packDir = join(rootDir, 'pack', 'windows');
+  const { VERSION } = await import(pathToFileURL(join(rootDir, 'daily.mjs')).href);
+  const top = `tvbox-src-windows-v${VERSION}/`;
+  const toCrlf = (buf) => Buffer.from(buf.toString('utf8').replace(/\r?\n/g, '\r\n'), 'utf8');
   const entries = [
-    { name: 'node/node.exe', data: readFileSync(nodeExePath) },
-    { name: 'daily.mjs', data: readFileSync(join(rootDir, 'daily.mjs')) },
-    { name: 'runtime.json', data: readFileSync(join(packDir, 'runtime.windows.json')) },
-    { name: 'run.bat', data: readFileSync(join(packDir, 'run.bat')) },
-    { name: 'README.txt', data: readFileSync(join(packDir, 'README.txt')) },
+    { name: `${top}node/node.exe`, data: readFileSync(nodeExePath) },
+    { name: `${top}daily.mjs`, data: readFileSync(join(rootDir, 'daily.mjs')) },
+    { name: `${top}runtime.json`, data: readFileSync(join(packDir, 'runtime.windows.json')) },
+    { name: `${top}run.bat`, data: toCrlf(readFileSync(join(packDir, 'run.bat'))) },
+    { name: `${top}README.txt`, data: readFileSync(join(packDir, 'README.txt')) },
   ];
   const zip = makeZip(entries);
   mkdirSync(dirname(outZip), { recursive: true });
@@ -159,7 +164,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const rootDir = resolve(arg('--root') || join(dirname(fileURLToPath(import.meta.url)), '..', '..'));
-  const { VERSION } = await import(join(rootDir, 'daily.mjs'));
+  const { VERSION } = await import(pathToFileURL(join(rootDir, 'daily.mjs')).href);
   const outZip = resolve(arg('--out') || join(rootDir, 'out', 'windows', `tvbox-src-windows-v${VERSION}.zip`));
 
   const { zipPath, entries } = await buildPackage({ nodeExePath, rootDir, outZip });
@@ -170,7 +175,7 @@ export async function main(argv = process.argv.slice(2)) {
 
 const isDirectRun =
   process.argv[1] &&
-  import.meta.url.toLowerCase() === new URL(`file:///${process.argv[1].replace(/\\/g, '/')}`).href.toLowerCase();
+  import.meta.url.toLowerCase() === pathToFileURL(process.argv[1]).href.toLowerCase();
 
 if (isDirectRun) {
   main().then((code) => process.exit(code)).catch((e) => {

@@ -85,6 +85,27 @@ function extractZip(zipPath, destDir) {
   ]);
 }
 
+test('run.bat 缺 runtime.json 且无法生成时报错退出，不静默落默认配置', () => {
+  const bat = read('pack/windows/run.bat');
+  assert.match(bat, /copy \/y "runtime\.windows\.json" "runtime\.json"/);
+  // copy 之后必须有二次存在性检查，失败即退出
+  assert.match(bat, /if not exist "runtime\.json"/g);
+  const checks = bat.match(/if not exist "runtime\.json"/g).length;
+  assert.ok(checks >= 2, 'runtime.json 缺失时没有二次检查，会静默落到 daily.mjs 默认配置(启用publish)');
+  assert.match(bat, /无法生成/);
+});
+
+test('run.bat 不含裸尖括号占位符（cmd 会当重定向符解析）', () => {
+  const bat = read('pack/windows/run.bat');
+  assert.doesNotMatch(bat, /<时间戳>/);
+});
+
+test('build.mjs 的 isDirectRun 用 pathToFileURL 判断（手搓 URL 在含空格/中文路径下失效）', () => {
+  const src = read('pack/windows/build.mjs');
+  assert.match(src, /pathToFileURL\(process\.argv\[1\]\)/);
+  assert.doesNotMatch(src, /new URL\(`file:\/\/\/\$\{/);
+});
+
 test('makeZip 产出的 zip 结构合法（真解压+内容比对）', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tvbox-zip-'));
   const zipPath = join(dir, 'a.zip');
@@ -99,23 +120,28 @@ test('makeZip 产出的 zip 结构合法（真解压+内容比对）', () => {
   assert.deepEqual(readFileSync(join(dest, 'dir/inner.bin')), Buffer.from([0, 1, 2, 3]));
 });
 
-test('buildPackage 组装的包含五个文件，runtime.windows.json 改名 runtime.json', async () => {
+test('buildPackage 组装的包含五个文件并带顶层目录，runtime.windows.json 改名 runtime.json', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tvbox-pkg-'));
   const zipPath = join(dir, 'pkg.zip');
   await buildPackage({ nodeExePath: process.execPath, rootDir: ROOT, outZip: zipPath });
   const dest = join(dir, 'out');
   extractZip(zipPath, dest);
+  const top = 'tvbox-src-windows-v1.0.0';
   for (const name of ['node/node.exe', 'daily.mjs', 'runtime.json', 'run.bat', 'README.txt']) {
-    assert.ok(existsSync(join(dest, ...name.split('/'))), '包缺文件: ' + name);
+    assert.ok(existsSync(join(dest, top, ...name.split('/'))), '包缺文件: ' + top + '/' + name);
   }
+  // zip 内 run.bat 必须是 CRLF（cmd 多行块解析安全），且无 BOM
+  const batInZip = readFileSync(join(dest, top, 'run.bat'), 'utf8');
+  assert.ok(batInZip.includes('\r\n'), 'zip 内 run.bat 不是 CRLF 行尾');
+  assert.ok(!batInZip.startsWith('\uFEFF'), 'run.bat 带 BOM，@echo off 会失效');
   // runtime.json 内容 = runtime.windows.json（改名搬运）
   assert.equal(
-    readFileSync(join(dest, 'runtime.json'), 'utf8'),
+    readFileSync(join(dest, top, 'runtime.json'), 'utf8'),
     read('pack/windows/runtime.windows.json')
   );
   // node.exe 字节完整（大小一致）
   assert.equal(
-    statSync(join(dest, 'node', 'node.exe')).size,
+    statSync(join(dest, top, 'node', 'node.exe')).size,
     statSync(process.execPath).size
   );
 });

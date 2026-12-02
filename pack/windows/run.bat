@@ -20,8 +20,13 @@ if not exist "daily.mjs" (
     exit /b 1
 )
 if not exist "runtime.json" (
-    echo     runtime.json 不存在，从 runtime.windows.json 生成...
+    echo     runtime.json 不存在，尝试从 runtime.windows.json 生成...
     copy /y "runtime.windows.json" "runtime.json" >nul
+)
+if not exist "runtime.json" (
+    echo     错误: runtime.json 缺失且无法生成，包可能不完整，请重新下载
+    pause
+    exit /b 1
 )
 echo     OK：node / daily.mjs / runtime.json 就绪
 
@@ -39,7 +44,7 @@ if not "%EXITCODE%"=="0" (
 echo [3/3] 完成！产物位置：
 echo     config.json : %CD%\out\latest\config.json   （FongMi 订阅用这个）
 echo     报告        : %CD%\out\latest\report.md     （测速与热片明细）
-echo     历史目录    : %CD%\out\<时间戳>\
+echo     历史目录    : %CD%\out\ 下按日期时间命名的子目录
 echo.
 echo 把 config.json 的完整路径填进 FongMi 的配置地址即可。
 pause
