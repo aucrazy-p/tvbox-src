@@ -13,6 +13,10 @@
     "maxTtfbMs": 8000,
     "keepRuns": 30
   },
+  "filter": {
+    "blockedHosts": [],
+    "suspiciousWarnOnly": true
+  },
   "probe": {
     "concurrency": 16,
     "timeoutMs": 8000,

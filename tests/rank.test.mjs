@@ -169,3 +169,20 @@ test('buildConfig 产物不含评分与播放内部字段', () => {
   }
   assert.equal(cfg.spider, 'https://s.com/spider.jar');
 });
+
+test('renderReport 含已屏蔽主机小节，列出被屏蔽项', () => {
+  const md = renderReport([], {
+    blockedHosts: ['dgpengcheng.com', '*.bad.com'],
+    blockedCount: 3,
+  });
+  assert.match(md, /已屏蔽/);
+  assert.match(md, /dgpengcheng\.com/);
+  assert.match(md, /3/);
+});
+
+test('renderReport 含可疑主机小节，只提示不删除', () => {
+  const md = renderReport([{ key: 'a', name: 'A', type: 3, domain: 'x.com', status: 200, ttfbMs: 100, warnings: ['suspicious: eval(atob('] }], {});
+  assert.match(md, /可疑/);
+  assert.match(md, /只标不删|不删除|仅提示/);
+  assert.match(md, /eval\(atob/);
+});

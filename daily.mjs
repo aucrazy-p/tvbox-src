@@ -28,6 +28,7 @@ export const DEFAULTS = {
     lastGoodDir: 'out/last-good',
   },
   output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30 },
+  filter: { blockedHosts: [], suspiciousWarnOnly: true },
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
   play: {
     enabled: true,
@@ -1206,6 +1207,84 @@ export function scoreHotSearch(all, opts = {}) {
 }
 
 /**
+ * 判断 host 是否命中黑名单规则。
+ * 裸域匹配自身与所有子域；*. 前缀只匹配子域；IP 精确匹配。
+ * 不做通配前缀（127.* 之类故意不支持）。
+ */
+export function matchHost(host, pattern) {
+  const h = String(host || '').trim().toLowerCase().split(':')[0].replace(/\.$/, '');
+  const p = String(pattern || '').trim().toLowerCase().split(':')[0].replace(/\.$/, '');
+  if (!h || !p) return false;
+  if (p.startsWith('*.')) {
+    const base = p.slice(2);
+    return h.endsWith('.' + base) && h !== base;
+  }
+  return h === p || h.endsWith('.' + p);
+}
+
+/** 从 URL 提取 host 并判断是否被任一规则屏蔽 */
+export function isBlocked(url, patterns) {
+  let host;
+  try {
+    host = new URL(String(url)).host;
+  } catch {
+    return false;
+  }
+  return (patterns || []).some((p) => matchHost(host, p));
+}
+
+const SUSPICIOUS_HIGH = [
+  { re: /eval\s*\(\s*atob\s*\(/i, tag: 'eval(atob(' },
+  { re: /document\.write\s*\(\s*unescape\s*\(/i, tag: 'document.write(unescape(' },
+  { re: /eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)/i, tag: 'packer 混淆' },
+];
+
+const SUSPICIOUS_WORDS = ['木马', '后门', 'trojan', 'malware', '病毒查杀', '已被入侵', 'hacked', '博彩', '时时彩', '开户送'];
+const MAX_SCAN_BYTES = 512 * 1024;
+
+/**
+ * 扫描页面 HTML 的可疑挂马特征。权重制：高危单项 2 分，普通词 1 分，累计 ≥2 判可疑。
+ * 只对 text/html 且 ≤512KB 的正文扫描，非 HTML 直接跳过。
+ * 只标不删 —— 调用方决定是否影响排序。
+ */
+export function scanSuspicious(body, contentType) {
+  const empty = { suspicious: false, score: 0, reasons: [] };
+  const ct = String(contentType || '').toLowerCase();
+  if (ct && !ct.includes('html')) return empty;
+  const text = String(body == null ? '' : body);
+  if (!text || text.length > MAX_SCAN_BYTES) return empty;
+
+  let score = 0;
+  const reasons = [];
+  for (const f of SUSPICIOUS_HIGH) {
+    if (f.re.test(text)) {
+      score += 2;
+      reasons.push(f.tag);
+    }
+  }
+  // 隐藏 iframe
+  if (/<iframe\b[^>]*>/i.test(text) && /display\s*:\s*none|width\s*=\s*["']?\s*0|height\s*=\s*["']?\s*0/i.test(text)) {
+    score += 2;
+    reasons.push('隐藏 iframe');
+  }
+  // 强制跳转劫持
+  if (/window\.location\.replace/i.test(text) && /top\.location/i.test(text)) {
+    score += 2;
+    reasons.push('跳转劫持');
+  }
+  const lower = text.toLowerCase();
+  let wordHits = 0;
+  for (const w of SUSPICIOUS_WORDS) {
+    if (lower.includes(w)) {
+      wordHits++;
+      if (reasons.length < 8) reasons.push(w);
+    }
+  }
+  score += wordHits;
+  return { suspicious: score >= 2, score, reasons };
+}
+
+/**
  * 解析 vod_remarks 的剧集进度。电影类标记返回 ep=null，不参与剧集评分。
  * @returns {{ep: number|null, total: number|null, ongoing: boolean}}
  */
@@ -1558,10 +1637,18 @@ export async function probeOne(url, opts = {}) {
     return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
   }
 
-  if (bytes < MIN_BODY_BYTES) {
-    return { url, ok: false, status: res.status, ttfbMs, bytes, error: `内容过小 (${bytes}B)` };
+  // B · 可疑特征只标不删：仅对 HTML 首页扫描，不影响 ok 与排序
+  const warnings = [];
+  const ct = String((res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '');
+  if (validate !== 'cms' && (/html/i.test(ct) || /^\s*<!doctype html|^\s*<html/i.test(body))) {
+    const scan = scanSuspicious(body.slice(0, 512000), ct || 'text/html');
+    if (scan.suspicious) warnings.push('suspicious: ' + scan.reasons.slice(0, 4).join(','));
   }
-  return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
+
+  if (bytes < MIN_BODY_BYTES) {
+    return { url, ok: false, status: res.status, ttfbMs, bytes, error: `内容过小 (${bytes}B)`, warnings };
+  }
+  return { url, ok: true, status: res.status, ttfbMs, bytes, error: '', warnings };
 }
 
 /**
@@ -1682,12 +1769,19 @@ export function applyHardElimination(entries, opts = {}) {
  * @returns {{main: object[], panB: object[]}}
  */
 export function rankAndSelect(entries, opts = {}) {
-  const { topN = 66, maxTtfbMs = 8000, useScore = false } = opts;
+  const { topN = 66, maxTtfbMs = 8000, useScore = false, blockedHosts = [] } = opts;
 
   const panB = [];
   const candidates = [];
+  const blocked = [];
   for (const x of entries) {
-    (x && x.pan === 'B' ? panB : candidates).push(x);
+    if (!x) continue;
+    const domainBlocked = (x.domain || '') && blockedHosts.some((p) => matchHost(x.domain, p));
+    if (blockedHosts.length && (domainBlocked || isBlocked(x.api || '', blockedHosts) || isBlocked(x.url || '', blockedHosts))) {
+      blocked.push(x);
+      continue;
+    }
+    (x.pan === 'B' ? panB : candidates).push(x);
   }
 
   const pick = (list) => {
@@ -1710,7 +1804,7 @@ export function rankAndSelect(entries, opts = {}) {
     return sorted.map((x) => ({ ...x, name: decorateName(x) }));
   };
 
-  return { main: pick(candidates).slice(0, topN), panB: pick(panB) };
+  return { main: pick(candidates).slice(0, topN), panB: pick(panB), blocked };
 }
 
 /** 只把 FongMi 认识的字段写进产物，内部字段（domain、ttfbMs、来源等）一律不落盘 */
@@ -1754,6 +1848,30 @@ export function renderReport(entries, stats = {}) {
   ];
   for (const [k, v] of rows) {
     if (v !== undefined) lines.push(`- ${k}：${v}`);
+  }
+
+  lines.push('');
+  if (Array.isArray(stats.blockedHosts) && stats.blockedHosts.length) {
+    lines.push('');
+    lines.push('## 已屏蔽（filter.blockedHosts）');
+    lines.push('');
+    lines.push(`命中并剔除 ${stats.blockedCount || 0} 条，规则：${stats.blockedHosts.join('、')}`);
+    lines.push('');
+    lines.push('如确认误屏蔽，从 runtime.json 的 `filter.blockedHosts` 移除对应域名后重跑。');
+  }
+
+  const suspicious = Array.isArray(stats.suspicious) && stats.suspicious.length
+    ? stats.suspicious
+    : entries.filter((x) => x && Array.isArray(x.warnings) && x.warnings.length);
+  if (suspicious.length) {
+    lines.push('');
+    lines.push('## ⚠ 可疑主机（只标不删，不参与过滤）');
+    lines.push('');
+    lines.push('以下站点页面检出混淆/挂马特征，仅作提示；如需硬屏蔽，把域名加进 `filter.blockedHosts`。');
+    lines.push('');
+    for (const x of suspicious) {
+      lines.push(`- **${x.name || x.key}**（${x.domain || x.url || ''}）：${x.warnings.join('、')}`);
+    }
   }
 
   lines.push('');
@@ -2056,9 +2174,14 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         domain: safeHost(t.url),
       });
     }
-    stats.targets = targets.length;
+    // A · 黑名单在测速前过滤，省掉无意义的请求
+    const blockedHosts = Array.isArray(runtime?.filter?.blockedHosts) ? runtime.filter.blockedHosts : [];
+    const beforeFilter = targets.length;
+    const filteredTargets = targets.filter((t) => !isBlocked(t.url, blockedHosts));
+    stats.blocked = beforeFilter - filteredTargets.length;
+    stats.targets = filteredTargets.length;
 
-    const probes = await doProbeAll(targets, {
+    const probes = await doProbeAll(filteredTargets, {
       concurrency: runtime.probe.concurrency,
       timeoutMs: runtime.probe.timeoutMs,
       budgetMs: runtime.probe.budgetMs,
@@ -2086,6 +2209,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         status: p.status,
         bytes: p.bytes,
         error: p.error,
+        warnings: p.warnings || [],
         pan: t ? t.pan : null,
         searchable: src ? src.searchable : undefined,
         quickSearch: src ? src.quickSearch : undefined,
@@ -2180,11 +2304,13 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     }
 
     step(8, '排序归并…');
-    const { main, panB } = doRank(entries, {
+    const { main, panB, blocked: rankBlocked } = doRank(entries, {
       topN: runtime.output.topN,
       maxTtfbMs: runtime.output.maxTtfbMs,
       useScore: stats.useScore === true,
+      blockedHosts,
     });
+    if (rankBlocked && rankBlocked.length) stats.rankBlocked = rankBlocked.length;
     stats.selected = main.length;
     stats.panB = panB.length;
     logger.log(`      主榜 ${main.length}，网盘/磁力单列 ${panB.length}`);
@@ -2192,6 +2318,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     step(9, '组装、写入与发布…');
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
+    stats.blockedHosts = blockedHosts;
+    stats.blockedCount = (stats.blocked || 0) + (stats.rankBlocked || 0);
+    // 可疑项从全部 entries 收集，避免被淘汰的站消失在报告里
+    stats.suspicious = entries
+      .filter((x) => x && Array.isArray(x.warnings) && x.warnings.length)
+      .map((x) => ({ name: x.name, domain: x.domain, warnings: x.warnings }));
     const report = doRender(main, stats);
     const sourcesTxt = sources.map((s) => `${s.name}\t${s.url}`).join('\n') + '\n';
 
