@@ -162,6 +162,12 @@ cmd_publish() {
     *) return 0 ;;
   esac
 
+  # 本机目录随时可改：建站可能晚于安装，目录不绑定在安装时
+  if [ "$(json_get publish.local.enabled)" = "true" ]; then
+    read -rp "  本机发布目录（默认 $(json_get publish.local.dir)）> " ldir
+    [ -n "$ldir" ] && json_set publish.local.dir "$ldir"
+  fi
+
   if [ "$(json_get publish.sftp.enabled)" = "true" ]; then
     read -rp "  SFTP 主机地址 > " host; [ -n "$host" ] && json_set publish.sftp.host "$host"
     read -rp "  端口（默认 $(json_get publish.sftp.port)）> " port; [ -n "$port" ] && json_set publish.sftp.port "$port"

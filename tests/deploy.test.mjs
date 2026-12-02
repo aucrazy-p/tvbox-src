@@ -30,15 +30,16 @@ test('install.sh 安装 systemd 单元并启用定时器', () => {
   assert.match(sh, /etc\/systemd\/system\/tvbox\.service/);
 });
 
-test('install.sh 探测 1Panel 站点目录作为发布目录（2026-12-02 用户站点路径教训）', () => {
+test('install.sh 不再安装时自动探测1Panel，改为提示菜单可改（时序问题：建站可能晚于安装）', () => {
   const sh = read('deploy/install.sh');
-  assert.match(sh, /\/opt\/1panel\/www\/sites/);
-  assert.match(sh, /name index/, '应找 sites/<站>/index 目录');
-  assert.match(sh, /发布目录已设为/);
+  assert.doesNotMatch(sh, /检测到 1Panel 站点目录，发布目录已设为/, '不应在安装时自动改发布目录');
+  assert.match(sh, /tvbox 菜单 6/, '应提示建站后用菜单修改');
 });
 
-test('菜单 cmd_publish 支持 FTP 目标，cmd_test 有 FTP 连通测试', () => {
+test('菜单 cmd_publish 选本机目录时现场询问发布路径（可自定义）', () => {
   const sh = read('deploy/tvbox');
+  assert.match(sh, /本机发布目录/, '应询问本机发布目录');
+  assert.match(sh, /json_set publish\.local\.dir "\$ldir"/, '应把用户输入写入 local.dir');
   assert.match(sh, /publish\.ftp\.enabled/, '应有 FTP 启用开关写入');
   assert.match(sh, /publish\.ftp\.host/, '应有 FTP 主机交互采集');
   assert.match(sh, /publish\.ftp\.secure/, '应有 TLS 开关');
