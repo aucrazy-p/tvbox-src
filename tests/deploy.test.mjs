@@ -42,7 +42,7 @@ test('install.sh 不再安装时自动探测1Panel，改为提示菜单可改（
   assert.match(sh, /tvbox 菜单 6/, '应提示建站后用菜单修改');
 });
 
-test('菜单 cmd_publish 选本机目录时现场询问发布路径（可自定义）', () => {
+test('菜单 cmd_publish 目标独立配置独立启用，无组合选项（2026-12-02 用户反馈简化）', () => {
   const sh = read('deploy/tvbox');
   assert.match(sh, /本机发布目录/, '应询问本机发布目录');
   assert.match(sh, /json_set publish\.local\.dir "\$ldir"/, '应把用户输入写入 local.dir');
@@ -51,7 +51,14 @@ test('菜单 cmd_publish 选本机目录时现场询问发布路径（可自定�
   assert.match(sh, /publish\.ftp\.secure/, '应有 TLS 开关');
   assert.match(sh, /--list-only/, 'cmd_test 应用 curl 列目录测连通');
   assert.match(sh, /-K/, 'cmd_test 凭据应走 stdin 配置');
-  assert.doesNotMatch(sh, /两者同时/, '旧三选项文案应已替换');
+  // 组合选项移除：选哪个目标就只动哪个目标，不碰其他目标的开关
+  assert.doesNotMatch(sh, /两者同时|本机 \+ SFTP|本机 \+ FTP/, '不应再有排列组合选项');
+  // 每个目标独立启用 + 可单独关闭
+  assert.match(sh, /关闭哪个/, '应有单独关闭目标的入口');
+  const pub = sh.slice(sh.indexOf('cmd_publish()'), sh.indexOf('cmd_test()'));
+  assert.match(pub, /publish\.local\.enabled true/, '选本机只启用本机');
+  assert.match(pub, /publish\.sftp\.enabled true/, '选SFTP只启用SFTP');
+  assert.match(pub, /publish\.ftp\.enabled true/, '选FTP只启用FTP');
 });
 
 test('systemd service 用 oneshot + 超时，timer 有 Persistent', () => {

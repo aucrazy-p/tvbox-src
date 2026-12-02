@@ -145,67 +145,70 @@ cmd_reload() {
 
 cmd_publish() {
   need_root publish
-  echo "当前：本机 $(json_get publish.local.enabled)   SFTP $(json_get publish.sftp.enabled)"
-  echo "  1) 本机目录"
-  echo "  2) SFTP 远端"
-  echo "  3) FTP 远端（Serv-U 等面板主机）"
-  echo "  4) 本机 + SFTP"
-  echo "  5) 本机 + FTP"
+  echo "== 发布目标（开着几个就发布几个，互不影响） =="
+  echo "  1) 本机目录 [$(json_get publish.local.enabled)]   当前：$(json_get publish.local.dir)"
+  echo "  2) SFTP 远端 [$(json_get publish.sftp.enabled)]"
+  echo "  3) FTP 远端 [$(json_get publish.ftp.enabled)]"
+  echo "  4) 关闭某个目标"
   echo "  0) 返回"
   read -rp "选择 > " c
   case "$c" in
-    1) json_set publish.local.enabled true;  json_set publish.sftp.enabled false; json_set publish.ftp.enabled false ;;
-    2) json_set publish.local.enabled false; json_set publish.sftp.enabled true;  json_set publish.ftp.enabled false ;;
-    3) json_set publish.local.enabled false; json_set publish.sftp.enabled false; json_set publish.ftp.enabled true ;;
-    4) json_set publish.local.enabled true;  json_set publish.sftp.enabled true;  json_set publish.ftp.enabled false ;;
-    5) json_set publish.local.enabled true;  json_set publish.sftp.enabled false; json_set publish.ftp.enabled true ;;
+    # 选哪个目标只动哪个目标：改配置并打开开关，其他目标开关不变
+    1)
+      read -rp "  本机发布目录（回车保持 $(json_get publish.local.dir)）> " ldir
+      [ -n "$ldir" ] && json_set publish.local.dir "$ldir"
+      json_set publish.local.enabled true
+      ;;
+    2)
+      json_set publish.sftp.enabled true
+      read -rp "  SFTP 主机地址 > " host; [ -n "$host" ] && json_set publish.sftp.host "$host"
+      read -rp "  端口（默认 $(json_get publish.sftp.port)）> " port; [ -n "$port" ] && json_set publish.sftp.port "$port"
+      read -rp "  用户名 > " user; [ -n "$user" ] && json_set publish.sftp.user "$user"
+      read -rp "  认证方式 1)密钥 2)密码 [1] > " auth
+      if [ "$auth" = "2" ]; then
+        json_set publish.sftp.auth password
+        read -rsp "  密码 > " pass; echo; [ -n "$pass" ] && json_set publish.sftp.password "$pass"
+      else
+        json_set publish.sftp.auth key
+        local kp; kp="$(json_get publish.sftp.keyPath)"
+        read -rp "  私钥路径（默认 $kp）> " kp2; [ -n "$kp2" ] && json_set publish.sftp.keyPath "$kp2"
+        kp="$(json_get publish.sftp.keyPath)"
+        if [ ! -f "$kp" ]; then
+          echo "  私钥文件不存在：$kp"
+          echo "  请粘贴私钥内容（以 END 单独一行结束）："
+          local tmp; tmp="$(mktemp)"
+          while IFS= read -r line; do [ "$line" = "END" ] && break; printf '%s\n' "$line" >> "$tmp"; done
+          mkdir -p "$(dirname "$kp")"; mv "$tmp" "$kp"; chmod 600 "$kp"
+          echo "  已写入 $kp"
+        fi
+      fi
+      read -rp "  远端目录（默认 $(json_get publish.sftp.remoteDir)）> " rd; [ -n "$rd" ] && json_set publish.sftp.remoteDir "$rd"
+      read -rp "  立即测试连接？[Y/n] > " t
+      [ "$t" != "n" ] && cmd_test
+      ;;
+    3)
+      json_set publish.ftp.enabled true
+      read -rp "  FTP 主机地址 > " fhost; [ -n "$fhost" ] && json_set publish.ftp.host "$fhost"
+      read -rp "  端口（默认 $(json_get publish.ftp.port)）> " fport; [ -n "$fport" ] && json_set publish.ftp.port "$fport"
+      read -rp "  用户名 > " fuser; [ -n "$fuser" ] && json_set publish.ftp.user "$fuser"
+      read -rsp "  密码 > " fpass; echo; [ -n "$fpass" ] && json_set publish.ftp.password "$fpass"
+      read -rp "  远端目录（默认 $(json_get publish.ftp.remoteDir)）> " fdir; [ -n "$fdir" ] && json_set publish.ftp.remoteDir "$fdir"
+      read -rp "  要求 TLS/FTPS（服务器支持就保持 Y）[Y/n] > " fsec
+      if [ "$fsec" = "n" ] || [ "$fsec" = "N" ]; then json_set publish.ftp.secure false; else json_set publish.ftp.secure true; fi
+      read -rp "  立即测试连接？[Y/n] > " t
+      [ "$t" != "n" ] && cmd_test
+      ;;
+    4)
+      echo "  1) 本机 [$(json_get publish.local.enabled)]  2) SFTP [$(json_get publish.sftp.enabled)]  3) FTP [$(json_get publish.ftp.enabled)]"
+      read -rp "  关闭哪个 > " d
+      case "$d" in
+        1) json_set publish.local.enabled false ;;
+        2) json_set publish.sftp.enabled false ;;
+        3) json_set publish.ftp.enabled false ;;
+      esac
+      ;;
     *) return 0 ;;
   esac
-
-  # 本机目录随时可改：建站可能晚于安装，目录不绑定在安装时
-  if [ "$(json_get publish.local.enabled)" = "true" ]; then
-    read -rp "  本机发布目录（默认 $(json_get publish.local.dir)）> " ldir
-    [ -n "$ldir" ] && json_set publish.local.dir "$ldir"
-  fi
-
-  if [ "$(json_get publish.sftp.enabled)" = "true" ]; then
-    read -rp "  SFTP 主机地址 > " host; [ -n "$host" ] && json_set publish.sftp.host "$host"
-    read -rp "  端口（默认 $(json_get publish.sftp.port)）> " port; [ -n "$port" ] && json_set publish.sftp.port "$port"
-    read -rp "  用户名 > " user; [ -n "$user" ] && json_set publish.sftp.user "$user"
-    read -rp "  认证方式 1)密钥 2)密码 [1] > " auth
-    if [ "$auth" = "2" ]; then
-      json_set publish.sftp.auth password
-      read -rsp "  密码 > " pass; echo; [ -n "$pass" ] && json_set publish.sftp.password "$pass"
-    else
-      json_set publish.sftp.auth key
-      local kp; kp="$(json_get publish.sftp.keyPath)"
-      read -rp "  私钥路径（默认 $kp）> " kp2; [ -n "$kp2" ] && json_set publish.sftp.keyPath "$kp2"
-      kp="$(json_get publish.sftp.keyPath)"
-      if [ ! -f "$kp" ]; then
-        echo "  私钥文件不存在：$kp"
-        echo "  请粘贴私钥内容（以 END 单独一行结束）："
-        local tmp; tmp="$(mktemp)"
-        while IFS= read -r line; do [ "$line" = "END" ] && break; printf '%s\n' "$line" >> "$tmp"; done
-        mkdir -p "$(dirname "$kp")"; mv "$tmp" "$kp"; chmod 600 "$kp"
-        echo "  已写入 $kp"
-      fi
-    fi
-    read -rp "  远端目录（默认 $(json_get publish.sftp.remoteDir)）> " rd; [ -n "$rd" ] && json_set publish.sftp.remoteDir "$rd"
-    read -rp "  立即测试连接？[Y/n] > " t
-    [ "$t" != "n" ] && cmd_test
-  fi
-
-  if [ "$(json_get publish.ftp.enabled)" = "true" ]; then
-    read -rp "  FTP 主机地址 > " fhost; [ -n "$fhost" ] && json_set publish.ftp.host "$fhost"
-    read -rp "  端口（默认 $(json_get publish.ftp.port)）> " fport; [ -n "$fport" ] && json_set publish.ftp.port "$fport"
-    read -rp "  用户名 > " fuser; [ -n "$fuser" ] && json_set publish.ftp.user "$fuser"
-    read -rsp "  密码 > " fpass; echo; [ -n "$fpass" ] && json_set publish.ftp.password "$fpass"
-    read -rp "  远端目录（默认 $(json_get publish.ftp.remoteDir)）> " fdir; [ -n "$fdir" ] && json_set publish.ftp.remoteDir "$fdir"
-    read -rp "  要求 TLS/FTPS（服务器支持就保持 Y）[Y/n] > " fsec
-    if [ "$fsec" = "n" ] || [ "$fsec" = "N" ]; then json_set publish.ftp.secure false; else json_set publish.ftp.secure true; fi
-    read -rp "  立即测试连接？[Y/n] > " t
-    [ "$t" != "n" ] && cmd_test
-  fi
   echo "已保存到 $CFG"
 }
 
