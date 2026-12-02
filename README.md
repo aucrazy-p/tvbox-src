@@ -37,6 +37,12 @@ curl -fsSL https://raw.githubusercontent.com/aucrazy-p/tvbox-src/main/deploy/ins
 典型流程：装完 → `tvbox config` 填发布目录（1Panel 网站根目录）→ `tvbox run` →
 FongMi 配置地址填 `https://<你的域名>/config.json`。
 
+**已装机器的日常更新**（`git pull` 只更新代码，菜单命令是安装时的副本，要一起刷新）：
+
+```bash
+cd /opt/tvbox && git pull && install -m 755 deploy/tvbox /usr/local/bin/tvbox
+```
+
 ### 2. Windows 免安装包（双击就能跑）
 
 到 [Releases](https://github.com/aucrazy-p/tvbox-src/releases) 下载 `tvbox-src-windows-v<版本>.zip`：
