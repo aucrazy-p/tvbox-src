@@ -302,6 +302,98 @@ export function stripJsonComments(src) {
   return out.replace(/,(\s*[}\]])/g, '$1');
 }
 
+/**
+ * 把 JSON 字符串内部的裸控制字符转义掉。
+ * 部分源站直接在字符串里写换行（Gson 宽松模式能读，JSON.parse 不能），
+ * 必须先清洗再解析。已有的合法反斜杠转义保持不动。
+ */
+export function sanitizeJsonControlChars(src) {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (const ch of String(src)) {
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inStr) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = !inStr;
+      out += ch;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (inStr && code < 0x20) {
+      out += ch === '\n' ? '\\n' : ch === '\r' ? '\\r' : ch === '\t' ? '\\t' : '\\u' + code.toString(16).padStart(4, '0');
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_IEND = Buffer.from([0x49, 0x45, 0x4e, 0x44]);
+
+/**
+ * 解「伪装图」：正常图片之后追加 `8字符 + ** + base64(明文JSON)`。
+ * PNG 走到 IEND chunk 结束，JPEG 取最后一个 FFD9（内部缩略图也含 FFD9）。
+ * 解不出返回 null，不猜。
+ * @param {Buffer|ArrayBuffer|string} input
+ * @returns {string|null} 清洗后的 JSON 文本
+ */
+export function decodeImageTail(input) {
+  let b;
+  try {
+    b = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  } catch {
+    return null;
+  }
+  if (b.length < 8) return null;
+
+  let tailStart = -1;
+  if (b.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    let p = 8;
+    while (p + 12 <= b.length) {
+      const len = b.readUInt32BE(p);
+      const type = b.subarray(p + 4, p + 8);
+      p += 12 + len;
+      if (type.equals(PNG_IEND) || p > b.length) break;
+    }
+    tailStart = p;
+  } else if (b[0] === 0xff && b[1] === 0xd8) {
+    tailStart = b.lastIndexOf(Buffer.from([0xff, 0xd9])) + 2;
+  }
+  if (tailStart < 0 || tailStart >= b.length) return null;
+
+  const tail = b.subarray(tailStart).toString('utf8');
+  const sep = tail.indexOf('**');
+  if (sep < 0) return null;
+  try {
+    const json = Buffer.from(tail.slice(sep + 2).trim(), 'base64').toString('utf8');
+    return sanitizeJsonControlChars(json);
+  } catch {
+    return null;
+  }
+}
+
+/** 兼容只提供 text() 的测试假响应与真实 fetch 的 arrayBuffer() */
+async function readResponseBody(res) {
+  if (typeof res.arrayBuffer === 'function') {
+    try {
+      return Buffer.from(await res.arrayBuffer());
+    } catch {
+      /* 落到 text() 兜底 */
+    }
+  }
+  return Buffer.from(await res.text());
+}
+
 function hexToBytes(hex) {
   const n = hex.length >> 1;
   const out = new Uint8Array(n);
@@ -373,10 +465,18 @@ export async function fetchConfig(url, fetchImpl = fetch) {
   if (!res || !res.ok) {
     throw new Error(`无法解析配置 ${url}: 全部拉取尝试失败 | ${attempts.join(' | ')}`);
   }
-  const body = await res.text();
+  const rawBody = await readResponseBody(res);
+  const imageJson = decodeImageTail(rawBody);
+  const hadBom = !imageJson && rawBody.length >= 3 && rawBody[0] === 0xef && rawBody[1] === 0xbb && rawBody[2] === 0xbf;
+  const stripped = stripBom(imageJson || rawBody.toString('utf8')).trim();
 
-  const hadBom = body.charCodeAt(0) === 0xfeff;
-  const stripped = stripBom(body).trim();
+  if (imageJson) {
+    try {
+      return parseJsonObject(stripped, 'image');
+    } catch (e) {
+      attempts.push('image: ' + e.message);
+    }
+  }
 
   try {
     return parseJsonObject(stripped, hadBom ? 'bom' : 'raw');
