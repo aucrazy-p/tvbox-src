@@ -1,4 +1,13 @@
 {
+  "source": {
+    "extraUrls": [
+      { "name": "肥猫", "url": "https://6296.kstore.vip/facat.json" },
+      { "name": "老刘备", "url": "https://raw.liucn.cc/box/m.json" },
+      { "name": "饭太硬", "url": "http://www.xn--sss604efuw.net/tv" }
+    ],
+    "retries": 2,
+    "lastGoodDir": "out/last-good"
+  },
   "output": {
     "topN": 66,
     "maxTtfbMs": 8000,

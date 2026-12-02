@@ -8,7 +8,7 @@
 
 import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { webcrypto } from 'node:crypto';
+import { webcrypto, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,16 @@ export const VERSION = '1.0.0';
 
 /** 运行时配置默认值。字段含义见 spec §5.4 */
 export const DEFAULTS = {
+  source: {
+    // juwanhezi 列表之外、实测可用的三个源（ysc 仓库交叉验证）
+    extraUrls: [
+      { name: '肥猫', url: 'https://6296.kstore.vip/facat.json' },
+      { name: '老刘备', url: 'https://raw.liucn.cc/box/m.json' },
+      { name: '饭太硬', url: 'http://www.xn--sss604efuw.net/tv' },
+    ],
+    retries: 2,
+    lastGoodDir: 'out/last-good',
+  },
   output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30 },
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
   publish: {
@@ -237,6 +247,17 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     seen.add(r.url);
     out.push({ name: r.name, url: r.url });
   }
+
+  // 列表页之外的固定补充源。本身是配置地址，不需要翻页，
+  // 可达性在下一步拉配置时统一验证（失败会走 last-good 兜底）。
+  const extras = Array.isArray(runtime?.source?.extraUrls) ? runtime.source.extraUrls : [];
+  for (const e of extras) {
+    const url = String((e && e.url) || e || '').trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const name = (e && e.name) || url.split('/').filter(Boolean).pop() || url;
+    out.push({ name, url });
+  }
   return out;
 }
 
@@ -454,15 +475,65 @@ function parseJsonObject(text, via) {
   return { config: v, via };
 }
 
+/** 文件名安全的缓存路径：URL 取 sha1 前 16 位 */
+function lastGoodPath(dir, url) {
+  return join(dir, createHash('sha1').update(String(url)).digest('hex').slice(0, 16) + '.json');
+}
+
+function readLastGood(dir, url) {
+  try {
+    const p = lastGoodPath(dir, url);
+    if (!existsSync(p)) return null;
+    const v = JSON.parse(readFileSync(p, 'utf8'));
+    return v && typeof v === 'object' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastGood(dir, url, config) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(lastGoodPath(dir, url), JSON.stringify(config));
+  } catch {
+    /* 缓存写失败不影响主流程 */
+  }
+}
+
+/** 超时/连接错/空响应属瞬态，值得重试；4xx/5xx 与证书错是确定性的 */
+function isTransientError(msg) {
+  return /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang|aborted|fetch failed/i.test(String(msg));
+}
+
 /**
- * 拉取单个配置源，依次尝试：原文 → 剥注释 → 2423 解密。
+ * 拉取单个配置源，依次尝试：原文 → 剥注释 → 伪装图 → 2423 解密。
+ * 瞬态失败按 retries 重试；全部失败时读 last-good 缓存兜底。
  * @param {string} url
  * @param {Function} [fetchImpl]
+ * @param {{retries?: number, lastGoodDir?: string}} [opts]
  * @returns {Promise<{config: object, via: string}>}
  */
-export async function fetchConfig(url, fetchImpl = fetch) {
-  const { res, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: 20000 });
-  if (!res || !res.ok) {
+export async function fetchConfig(url, fetchImpl = fetch, opts = {}) {
+  const { retries = 0, lastGoodDir = '' } = opts;
+  const attempts = [];
+  let res = null;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const got = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: 20000 });
+    attempts.push(...got.attempts);
+    if (got.res && got.res.ok) {
+      res = got.res;
+      break;
+    }
+    const last = got.attempts[got.attempts.length - 1] || '';
+    if (!isTransientError(last)) break;
+  }
+
+  if (!res) {
+    if (lastGoodDir) {
+      const cached = readLastGood(lastGoodDir, url);
+      if (cached) return { config: cached, via: 'cached' };
+    }
     throw new Error(`无法解析配置 ${url}: 全部拉取尝试失败 | ${attempts.join(' | ')}`);
   }
   const rawBody = await readResponseBody(res);
@@ -470,29 +541,34 @@ export async function fetchConfig(url, fetchImpl = fetch) {
   const hadBom = !imageJson && rawBody.length >= 3 && rawBody[0] === 0xef && rawBody[1] === 0xbb && rawBody[2] === 0xbf;
   const stripped = stripBom(imageJson || rawBody.toString('utf8')).trim();
 
+  const finish = (result) => {
+    if (lastGoodDir) writeLastGood(lastGoodDir, url, result.config);
+    return result;
+  };
+
   if (imageJson) {
     try {
-      return parseJsonObject(stripped, 'image');
+      return finish(parseJsonObject(stripped, 'image'));
     } catch (e) {
       attempts.push('image: ' + e.message);
     }
   }
 
   try {
-    return parseJsonObject(stripped, hadBom ? 'bom' : 'raw');
+    return finish(parseJsonObject(stripped, hadBom ? 'bom' : 'raw'));
   } catch (e) {
     attempts.push('raw: ' + e.message);
   }
 
   try {
-    return parseJsonObject(stripJsonComments(stripped), 'comments');
+    return finish(parseJsonObject(stripJsonComments(stripped), 'comments'));
   } catch (e) {
     attempts.push('comments: ' + e.message);
   }
 
   if (stripped.startsWith('2423')) {
     try {
-      return parseJsonObject(await decrypt2423(stripped), '2423');
+      return finish(parseJsonObject(await decrypt2423(stripped), '2423'));
     } catch (e) {
       attempts.push('2423: ' + e.message);
     }
@@ -1401,8 +1477,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         while (cursor < sources.length) {
           const src = sources[cursor++];
           try {
-            const { config, via } = await doFetchConfig(src.url);
+            const { config, via } = await doFetchConfig(src.url, undefined, {
+              retries: runtime.source?.retries ?? 0,
+              lastGoodDir: runtime.source?.lastGoodDir || '',
+            });
             configs.push({ url: src.url, name: src.name, config });
+            if (via === 'cached') stats.cachedConfigs = (stats.cachedConfigs || 0) + 1;
             if (verbose) logger.log(`      OK  ${src.name} (${via})`);
           } catch (e) {
             failures.push(`${src.name}: ${e.message}`);
