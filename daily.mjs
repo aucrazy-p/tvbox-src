@@ -83,6 +83,11 @@ export const DEFAULT_SOURCE_LIST_URL = 'https://juwanhezi.com/jsonlist';
 const UA_BROWSER =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const UA_OKHTTP = 'okhttp/3.12.0';
+// UA 阶梯：完整 Chrome UA 会被部分源站判为爬虫直接 403，
+// 电视盒子/极简 UA 反而能拿到真实配置（本机与 ysc 仓库双向印证）。
+const UA_LADDER = [UA_OKHTTP, 'TVBox/1.0.0', 'Mozilla/5.0'];
+// 只有鉴权类拒绝才值得换 UA；5xx / 网络错误换 UA 纯属浪费时间。
+const UA_SWITCH_STATUS = new Set([401, 403, 406]);
 
 const SOURCE_ROW_RE =
   /<label[^>]*>([^<]+)<\/label>[\s\S]{0,500}?<input[^>]*value="([^"]+)"[\s\S]{0,500}?data-status="(\d+)"[\s\S]{0,200}?data-speed="(\d+)"/g;
@@ -364,26 +369,11 @@ function parseJsonObject(text, via) {
  * @returns {Promise<{config: object, via: string}>}
  */
 export async function fetchConfig(url, fetchImpl = fetch) {
-  const attempts = [];
-  let body = null;
-
-  for (const ua of [UA_BROWSER, UA_OKHTTP]) {
-    try {
-      const res = await fetchImpl(url, {
-        headers: { 'User-Agent': ua },
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      body = await res.text();
-      break;
-    } catch (e) {
-      attempts.push(`拉取(${ua.slice(0, 8)}): ${e.message}`);
-    }
-  }
-
-  if (body === null) {
+  const { res, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: 20000 });
+  if (!res || !res.ok) {
     throw new Error(`无法解析配置 ${url}: 全部拉取尝试失败 | ${attempts.join(' | ')}`);
   }
+  const body = await res.text();
 
   const hadBom = body.charCodeAt(0) === 0xfeff;
   const stripped = stripBom(body).trim();
@@ -873,6 +863,38 @@ export function buildProbeTarget(site, cspOrigins) {
   return null;
 }
 
+/**
+ * 按 UA 阶梯发请求：okhttp → TVBox → 短浏览器。
+ * 仅 401/403/406 才换下一个 UA；网络异常与其他状态码立即结束。
+ * fetchConfig 与 probeOne 共用，避免两处 UA 策略漂移。
+ * @returns {Promise<{res: any|null, ua: string, ttfbMs: number, attempts: string[]}>}
+ */
+async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000 } = {}) {
+  const started = Date.now();
+  const attempts = [];
+  for (const ua of UA_LADDER) {
+    const t0 = Date.now();
+    let res;
+    try {
+      res = await withTimeout(
+        fetchImpl(url, {
+          headers: { 'User-Agent': ua },
+          signal: AbortSignal.timeout(timeoutMs),
+        }),
+        timeoutMs
+      );
+    } catch (e) {
+      attempts.push(`拉取(${ua.slice(0, 8)}): ${e.message}`);
+      return { res: null, ua, ttfbMs: Date.now() - t0, attempts };
+    }
+    const ttfbMs = Date.now() - t0;
+    if (res.ok) return { res, ua, ttfbMs, attempts };
+    attempts.push(`拉取(${ua.slice(0, 8)}): HTTP ${res.status}`);
+    if (!UA_SWITCH_STATUS.has(res.status)) return { res, ttfbMs, attempts };
+  }
+  return { res: null, ua: UA_LADDER[UA_LADDER.length - 1], ttfbMs: Date.now() - started, attempts };
+}
+
 /** 给不理会 AbortSignal 的 Promise 也加一道超时，避免注入实现时永久悬挂 */
 function withTimeout(promise, ms) {
   let timer;
@@ -893,56 +915,42 @@ function withTimeout(promise, ms) {
  */
 export async function probeOne(url, opts = {}) {
   const { timeoutMs = 8000, fetchImpl = fetch, validate = 'size' } = opts;
-  const started = Date.now();
+  const { res, ttfbMs, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
 
+  if (!res) {
+    return { url, ok: false, status: 0, ttfbMs, bytes: 0, error: attempts.join('; ') || 'fetch failed' };
+  }
+  if (!res.ok) {
+    return { url, ok: false, status: res.status, ttfbMs, bytes: 0, error: `HTTP ${res.status}` };
+  }
+
+  let body;
   try {
-    const res = await withTimeout(
-      fetchImpl(url, {
-        method: 'GET',
-        headers: { 'User-Agent': UA_BROWSER },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs),
-      }),
-      timeoutMs
-    );
-    const ttfbMs = Date.now() - started;
+    body = await withTimeout(res.text(), timeoutMs);
+  } catch (e) {
+    return { url, ok: false, status: res.status, ttfbMs, bytes: 0, error: String((e && e.message) || e) };
+  }
+  const bytes = body.length;
 
-    if (!res.ok) {
-      return { url, ok: false, status: res.status, ttfbMs, bytes: 0, error: `HTTP ${res.status}` };
+  if (validate === 'cms') {
+    let j = null;
+    try {
+      j = JSON.parse(body);
+    } catch {
+      return { url, ok: false, status: res.status, ttfbMs, bytes, error: '返回不是 JSON' };
     }
-
-    const body = await res.text();
-    const bytes = body.length;
-
-    if (validate === 'cms') {
-      let j = null;
-      try {
-        j = JSON.parse(body);
-      } catch {
-        return { url, ok: false, status: res.status, ttfbMs, bytes, error: '返回不是 JSON' };
-      }
-      const hasList = Array.isArray(j && j.list) && j.list.length > 0;
-      const hasClass = Array.isArray(j && j.class) && j.class.length > 0;
-      if (!hasList && !hasClass) {
-        return { url, ok: false, status: res.status, ttfbMs, bytes, error: 'JSON 里没有非空 list/class' };
-      }
-      return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
-    }
-
-    if (bytes < MIN_BODY_BYTES) {
-      return { url, ok: false, status: res.status, ttfbMs, bytes, error: `内容过小 (${bytes}B)` };
+    const hasList = Array.isArray(j && j.list) && j.list.length > 0;
+    const hasClass = Array.isArray(j && j.class) && j.class.length > 0;
+    if (!hasList && !hasClass) {
+      return { url, ok: false, status: res.status, ttfbMs, bytes, error: 'JSON 里没有非空 list/class' };
     }
     return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
-  } catch (e) {
-    return {
-      url,
-      ok: false,
-      status: 0,
-      ttfbMs: Date.now() - started,
-      bytes: 0,
-      error: e && e.name === 'TimeoutError' ? `timeout after ${timeoutMs}ms` : String((e && e.message) || e),
-    };
   }
+
+  if (bytes < MIN_BODY_BYTES) {
+    return { url, ok: false, status: res.status, ttfbMs, bytes, error: `内容过小 (${bytes}B)` };
+  }
+  return { url, ok: true, status: res.status, ttfbMs, bytes, error: '' };
 }
 
 /**

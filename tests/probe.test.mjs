@@ -157,3 +157,27 @@ test('buildProbeTarget 对无 API 的 csp 站保持测首页并标 web', () => {
   assert.equal(t.kind, 'csp');
   assert.equal(t.url, 'https://o.com/');
 });
+
+test('probeOne 遇 403 时换 UA 重试并记录成功那次的 TTFB', async () => {
+  const uas = [];
+  let n = 0;
+  const fake = async (u, init) => {
+    uas.push(init.headers['User-Agent']);
+    n++;
+    return n < 2
+      ? { ok: false, status: 403, text: async () => '' }
+      : okRes(2048);
+  };
+  const r = await probeOne('https://x/', { timeoutMs: 1000, fetchImpl: fake });
+  assert.equal(r.ok, true);
+  assert.deepEqual(uas, ['okhttp/3.12.0', 'TVBox/1.0.0']);
+});
+
+test('probeOne 遇 500 不换 UA', async () => {
+  let calls = 0;
+  const fake = async () => { calls++; return { ok: false, status: 500, text: async () => '' }; };
+  const r = await probeOne('https://x/', { timeoutMs: 1000, fetchImpl: fake });
+  assert.equal(r.ok, false);
+  assert.equal(r.status, 500);
+  assert.equal(calls, 1);
+});
