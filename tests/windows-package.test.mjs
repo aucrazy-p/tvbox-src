@@ -176,6 +176,8 @@ test('workflow Node 下载有重试与镜像回退（2026-12-02 CI 连接重置�
   assert.match(yml, /nodejs\.org/, '应保留 nodejs.org 官方源');
   assert.match(yml, /npmmirror\.com/, '应有 npmmirror 镜像回退');
   assert.match(yml, /for\s+\w+\s+in\s+1\.\.3|for\s+\w+\s+in\s+\$\(seq|retries|RETRY/i, '应有重试循环');
-  // SHA256 校验在两条路径上都存在
-  assert.match(yml, /sha256sum\s+-c/, '镜像下载也必须过校验');
+  // 校验：文件名与 SHASUMS 清单不一致（node.zip vs node-v…zip），必须先取期望哈希再比对
+  // （2026-12-02 CI 复跑暴露：sha256sum -c 按清单文件名找文件，报 No such file or directory）
+  assert.match(yml, /expected=\$/, '应先从 SHASUMS 提取期望哈希');
+  assert.match(yml, /sha256sum\s+-c/, '最终必须过 sha256sum 校验');
 });

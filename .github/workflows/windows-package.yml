@@ -45,7 +45,11 @@ jobs:
             fetch_with_retry SHASUMS256.txt "https://npmmirror.com/mirrors/node/${NODE_VER}/SHASUMS256.txt" \
               || { echo "FATAL: cannot obtain SHASUMS256.txt"; exit 1; }
           fi
-          grep "${NODE_ZIP}" SHASUMS256.txt | sha256sum -c -
+          # 下载文件名是 node.zip，清单里是 node-v…zip —— sha256sum -c 按清单文件名找文件，
+          # 直接 -c 会报 No such file or directory（2026-12-02 复跑暴露），须先取期望哈希再比对。
+          expected=$(grep " ${NODE_ZIP}\$" SHASUMS256.txt | awk '{print $1}')
+          [ -n "$expected" ] || { echo "FATAL: $NODE_ZIP not found in SHASUMS256.txt"; exit 1; }
+          echo "$expected  node.zip" | sha256sum -c -
 
       - name: Extract node.exe
         shell: pwsh
