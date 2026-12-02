@@ -1110,6 +1110,204 @@ export async function fetchDetail(api, opts = {}) {
 }
 
 /**
+ * 解析 m3u8 索引：返回绝对分片地址；含 EXT-X-STREAM-INF 的是 master 列表，
+ * 首个子列表当作播放目标，交给调用方再跟一层。
+ */
+export function parseM3u8(text, baseUrl) {
+  const lines = String(text || '').split(/\r?\n/).map((s) => s.trim());
+  const segments = [];
+  let isMaster = false;
+  let expectUri = false;
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.startsWith('#')) {
+      if (/^#EXT-X-STREAM-INF/i.test(line)) isMaster = true;
+      continue;
+    }
+    if (expectUri) {
+      // master 列表只取第一个子 m3u8，其余忽略
+      if (!isMaster || segments.length === 0) segments.push(absolutize(line, baseUrl));
+      expectUri = false;
+      continue;
+    }
+    segments.push(absolutize(line, baseUrl));
+  }
+  // 普通媒体列表：expectUri 始终 false，上面已全部收进 segments；
+  // 这里去掉 master 场景里因 STREAM-INF 标记产生的多余项（只保留第一个）。
+  return { segments: isMaster ? segments.slice(0, 1) : segments, isMaster };
+}
+
+/** 吞吐分档。0.8Mbps 是硬淘汰线，低于它连标清都喂不饱。 */
+export function classifyThroughput(mbps) {
+  if (!(mbps >= 0.8)) return { level: 'fail', playable: false };
+  if (mbps >= 4) return { level: 'excellent', playable: true };
+  if (mbps >= 2) return { level: 'good', playable: true };
+  return { level: 'pass', playable: true };
+}
+
+/** 是否为 TLS 证书类错误 */
+function isCertError(e) {
+  const code = String((e && e.cause && e.cause.code) || (e && e.message) || '');
+  return /CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(code);
+}
+
+/**
+ * 播放测速：拉 m3u8 索引 → 抽首/中/尾分片 → 各读一小段算吞吐。
+ * 只读每片前 maxBytesPerSegment 字节（默认 512KB），不下载整片，资源占用极低。
+ * HTTPS 证书过期自动降级 HTTP 重试索引。
+ * @returns {Promise<{ok:boolean, mbps:number, indexTtfbMs:number, firstSegTtfbMs:number,
+ *                    segOk:number, segTotal:number, certExpired:boolean, level:string, error:string}>}
+ */
+export async function probePlayback(m3u8Url, opts = {}) {
+  const {
+    fetchImpl = fetch,
+    referer = '',
+    timeoutMs = 8000,
+    maxBytesPerSegment = 512000,
+    minMbps = 0.8,
+    concurrency = 3,
+  } = opts;
+  const headers = { 'User-Agent': UA_OKHTTP, ...(referer ? { Referer: referer } : {}) };
+  const result = {
+    ok: false, mbps: 0, indexTtfbMs: 0, firstSegTtfbMs: 0,
+    segOk: 0, segTotal: 0, certExpired: false, level: 'fail', error: '',
+  };
+
+  let text = null;
+  let usedBase = m3u8Url;
+  const tried = [];
+  const candidates = [m3u8Url];
+  if (String(m3u8Url).startsWith('https://')) candidates.push(String(m3u8Url).replace(/^https:\/\//i, 'http://'));
+  for (const u of candidates) {
+    const t0 = Date.now();
+    try {
+      const res = await withTimeout(
+        fetchImpl(u, { headers, signal: AbortSignal.timeout(timeoutMs) }),
+        timeoutMs
+      );
+      result.indexTtfbMs = Date.now() - t0;
+      if (!res.ok) {
+        result.error = `HTTP ${res.status}`;
+        continue;
+      }
+      text = await withTimeout(res.text(), timeoutMs);
+      usedBase = u;
+      break;
+    } catch (e) {
+      tried.push(String((e && e.message) || e));
+      if (isCertError(e)) result.certExpired = true;
+      let code = e && e.cause && e.cause.code;
+      if (!code && /^https:/i.test(u)) code = (String(e.message).match(/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/)) ? 'CERT_HAS_EXPIRED' : '';
+      if (code && !isCertError(e) && !/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(String(code))) {
+        result.error = String(code);
+      }
+      continue;
+    }
+  }
+  if (text === null) {
+    result.error = result.error || tried.join('; ') || '索引拉取失败';
+    return result;
+  }
+
+  let parsed = parseM3u8(text, usedBase);
+  if (parsed.isMaster && parsed.segments.length) {
+    // 跟一层子列表
+    try {
+      const res = await withTimeout(
+        fetchImpl(parsed.segments[0], { headers, signal: AbortSignal.timeout(timeoutMs) }),
+        timeoutMs
+      );
+      if (res.ok) {
+        const sub = await withTimeout(res.text(), timeoutMs);
+        parsed = parseM3u8(sub, parsed.segments[0]);
+      }
+    } catch {
+      /* 子列表拿不到就按原样继续，后面会判 0 片 */
+    }
+  }
+  const segs = parsed.segments;
+  result.segTotal = Math.min(segs.length, concurrency);
+  if (!segs.length) {
+    result.error = '索引里没有分片';
+    return result;
+  }
+
+  // 抽首 / 中 / 尾，去重后顺序固定
+  const picked = [];
+  const add = (i) => {
+    const s = segs[Math.max(0, Math.min(segs.length - 1, i))];
+    if (s && !picked.includes(s)) picked.push(s);
+  };
+  if (segs.length === 1) add(0);
+  else if (segs.length === 2) { add(0); add(1); }
+  else { add(0); add(Math.floor(segs.length / 2)); add(segs.length - 1); }
+  result.segTotal = picked.length;
+
+  const measures = [];
+  let firstTtfb = 0;
+  const measureOne = async (url, idx) => {
+    const t0 = Date.now();
+    let bytes = 0;
+    try {
+      const res = await withTimeout(
+        fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) }),
+        timeoutMs
+      );
+      if (!res.ok) return;
+      const ttfb = Date.now() - t0;
+      if (idx === 0) firstTtfb = ttfb;
+      const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null;
+      if (!reader) {
+        const buf = await withTimeout(res.arrayBuffer(), timeoutMs);
+        bytes = buf.byteLength || 0;
+      } else {
+        while (bytes < maxBytesPerSegment) {
+          const { done, value } = await withTimeout(reader.read(), timeoutMs);
+          if (done) break;
+          bytes += value.byteLength || value.length || 0;
+        }
+        if (typeof reader.cancel === 'function') await reader.cancel().catch(() => {});
+      }
+      const cost = Date.now() - t0;
+      if (cost > 0 && bytes > 0) measures.push({ bytes, cost });
+    } catch {
+      /* 单片失败只记 segOk，不影响其他片 */
+    }
+  };
+
+  // 串行小并发，避免对源站瞬间打满；3 片时并发上限即 3
+  let workerIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, picked.length) }, () => {
+    return (async () => {
+      let i = workerIdx++;
+      while (i < picked.length) {
+        await measureOne(picked[i], i);
+        i = workerIdx++;
+      }
+    })();
+  });
+  await Promise.all(workers);
+
+  result.firstSegTtfbMs = firstTtfb;
+  result.segOk = measures.length;
+  if (!measures.length) {
+    result.error = '所有分片均下载失败';
+    return result;
+  }
+  const totalBytes = measures.reduce((a, m) => a + m.bytes, 0);
+  const totalCost = measures.reduce((a, m) => a + m.cost, 0);
+  result.mbps = totalCost > 0 ? Number((totalBytes * 8 / totalCost / 1000).toFixed(3)) : 0;
+  result.level = classifyThroughput(result.mbps).level;
+  result.ok = result.segOk === result.segTotal && classifyThroughput(result.mbps).playable;
+  if (!result.ok && result.segOk === result.segTotal && result.mbps < minMbps) {
+    result.error = `吞吐 ${result.mbps}Mbps 低于 ${minMbps}Mbps 门槛`;
+  } else if (!result.ok) {
+    result.error = `分片 ${result.segOk}/${result.segTotal} 成功`;
+  }
+  return result;
+}
+
+/**
  * 按 UA 阶梯发请求：okhttp → TVBox → 短浏览器。
  * 仅 401/403/406 才换下一个 UA；网络异常与其他状态码立即结束。
  * fetchConfig 与 probeOne 共用，避免两处 UA 策略漂移。
