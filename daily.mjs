@@ -29,6 +29,14 @@ export const DEFAULTS = {
   },
   output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30 },
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
+  play: {
+    enabled: true,
+    deepProbeN: 40,      // 只对前 N 个存活 CMS 站做深度探测，控制请求量
+    hotListSize: 10,     // 豆瓣连载热片数
+    minMbps: 0.8,        // 播放吞吐硬淘汰线
+    searchTimeoutMs: 10000,
+    playbackTimeoutMs: 8000,
+  },
   publish: {
     local: { enabled: true, dir: '/www/wwwroot/tvbox' },
     sftp: {
@@ -1620,6 +1628,49 @@ function compareEntry(a, b) {
   return String(a.key).localeCompare(String(b.key));
 }
 
+/** 把 Mbps 映射到 0~1 的播放分（4Mbps 满分，0.8 起算） */
+function throughputScore(mbps) {
+  const m = Number(mbps);
+  if (!(m > 0)) return 0;
+  return Math.max(0, Math.min(1, (m - 0.8) / 3.2));
+}
+
+/**
+ * 七维综合评分（满分 100）。播放35 / 领先20 / 热片15 / 时效10 /
+ * 首片10 / 接口6 / 完整4。缺失的深度指标不倒扣，只让该项为 0。
+ */
+export function computeFinalScore(x) {
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const throttle = x && x.ok ? 1 : 0.35; // 失败站大幅降权但不归零
+  const ttfb = x && x.ttfbMs > 0 ? Math.max(0, Math.min(1, 2000 / x.ttfbMs)) : 0;
+  const seg = x && x.segTotal > 0 ? num(x.segOk) / num(x.segTotal) : 0;
+  const firstSeg = x && x.firstSegTtfbMs > 0 ? Math.max(0, Math.min(1, 1500 / x.firstSegTtfbMs)) : 0;
+  const parts =
+    throughputScore(x && x.mbps) * 35 +
+    num(x && x.leadScore) * 20 +
+    num(x && x.coverage) * 15 +
+    num(x && x.freshnessScore) * 10 +
+    firstSeg * 10 +
+    ttfb * 6 +
+    seg * 4;
+  return Number((parts * throttle).toFixed(2));
+}
+
+/**
+ * 三条硬淘汰：吞吐<0.8Mbps、分片全败、热片覆盖为 0。
+ * 深度指标缺失（未做深度探测）的站不淘汰，按原样保留。
+ */
+export function applyHardElimination(entries, opts = {}) {
+  const { minMbps = 0.8, requireHot = false } = opts;
+  return (entries || []).filter((x) => {
+    if (!x) return false;
+    if (Number.isFinite(Number(x.mbps)) && Number(x.mbps) > 0 && Number(x.mbps) < minMbps) return false;
+    if (Number(x.segTotal) > 0 && Number(x.segOk) === 0) return false;
+    if (requireHot && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
+    return true;
+  });
+}
+
 /**
  * 域名归并 + 分档排序 + Top N。
  *
@@ -1631,7 +1682,7 @@ function compareEntry(a, b) {
  * @returns {{main: object[], panB: object[]}}
  */
 export function rankAndSelect(entries, opts = {}) {
-  const { topN = 66, maxTtfbMs = 8000 } = opts;
+  const { topN = 66, maxTtfbMs = 8000, useScore = false } = opts;
 
   const panB = [];
   const candidates = [];
@@ -1649,7 +1700,14 @@ export function rankAndSelect(entries, opts = {}) {
       const prev = byDomain.get(d);
       if (!prev || compareEntry(x, prev) < 0) byDomain.set(d, x);
     }
-    return [...byDomain.values()].sort(compareEntry).map((x) => ({ ...x, name: decorateName(x) }));
+    const sorted = useScore
+      ? [...byDomain.values()].sort((a, b) => {
+          if (a.ok !== b.ok) return a.ok ? -1 : 1;
+          if ((Number(b.score) || 0) !== (Number(a.score) || 0)) return (Number(b.score) || 0) - (Number(a.score) || 0);
+          return compareEntry(a, b);
+        })
+      : [...byDomain.values()].sort(compareEntry);
+    return sorted.map((x) => ({ ...x, name: decorateName(x) }));
   };
 
   return { main: pick(candidates).slice(0, topN), panB: pick(panB) };
@@ -1876,6 +1934,13 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     resolveCspOrigins: doResolve = resolveCspOrigins,
     buildProbeTarget: doBuildTarget = buildProbeTarget,
     probeAll: doProbeAll = probeAll,
+    fetchDoubanHot: doDouban = fetchDoubanHot,
+    fetchDetail: doFetchDetail = fetchDetail,
+    probePlayback: doPlayback = probePlayback,
+    searchOne: doSearch = searchOne,
+    scoreHotSearch: doScoreHot = scoreHotSearch,
+    applyHardElimination: doEliminate = applyHardElimination,
+    computeFinalScore: doFinalScore = computeFinalScore,
     rankAndSelect: doRank = rankAndSelect,
     buildConfig: doBuildConfig = buildConfig,
     renderReport: doRender = renderReport,
@@ -1885,7 +1950,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
   } = deps;
 
   const stats = {};
-  const step = (n, msg) => logger.log(`[${n}/8] ${msg}`);
+  const step = (n, msg) => logger.log(`[${n}/9] ${msg}`);
 
   try {
     step(1, '抓取源列表…');
@@ -1993,7 +2058,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     stats.alive = okCount;
     logger.log(`      探测 ${probes.length}，存活 ${okCount}（${((okCount / (probes.length || 1)) * 100).toFixed(1)}%）`);
 
-    step(7, '排序归并…');
+    step(7, '汇总探测结果…');
     const entries = [];
     for (const p of probes) {
       const t = targets.find((x) => x.key === p.key);
@@ -2017,15 +2082,104 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       });
     }
 
+    const playCfg = runtime.play || {};
+    if (playCfg.enabled !== false) {
+      step(7, '播放性与热片深度探测…');
+      const deepN = Number(playCfg.deepProbeN || 40);
+      const hotN = Number(playCfg.hotListSize || 10);
+      const minMbps = Number(playCfg.minMbps || 0.8);
+
+      // 豆瓣热片单只拉一次，作为所有站的统一搜索词
+      const hotResult = await doDouban({ timeoutMs: playCfg.searchTimeoutMs || 12000 });
+      const hotList = buildHotList(hotResult.subjects || [], hotN);
+      stats.hotSource = hotResult.ok && hotList.length ? 'douban' : 'fallback';
+      stats.hotList = hotList.map((h) => h.title);
+      logger.log(`      热片单 ${hotList.length} 部（${stats.hotSource}）`);
+
+      // 只对存活的 CMS 站做深度探测，按 TTFB 取前 deepN 控制请求量
+      const cmsEntries = entries
+        .filter((x) => x.ok && x.pan !== 'B' && /^https?:\/\//i.test(x.api))
+        .sort((a, b) => a.ttfbMs - b.ttfbMs)
+        .slice(0, deepN);
+
+      const searchRows = [];
+      let played = 0;
+      let playable = 0;
+      for (const e of cmsEntries) {
+        let m3u8 = '';
+        try {
+          const detail = await doFetchDetail(e.api, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
+          const withUrl = (detail.list || []).find((x) => x.m3u8);
+          if (withUrl) m3u8 = withUrl.m3u8;
+        } catch {
+          /* detail 失败按无播放地址处理 */
+        }
+        if (m3u8) {
+          try {
+            const pb = await doPlayback(m3u8, {
+              referer: e.api,
+              timeoutMs: playCfg.playbackTimeoutMs || 8000,
+              minMbps,
+            });
+            e.mbps = pb.mbps;
+            e.segOk = pb.segOk;
+            e.segTotal = pb.segTotal;
+            e.firstSegTtfbMs = pb.firstSegTtfbMs;
+            e.certExpired = pb.certExpired;
+            e.playLevel = pb.level;
+            if (pb.mbps > 0) played++;
+            if (pb.ok) playable++;
+          } catch {
+            /* 播放测速失败按 0 处理 */
+          }
+        }
+
+        const searches = [];
+        for (const h of hotList) {
+          try {
+            searches.push(await doSearch(e.api, h.title, { timeoutMs: playCfg.searchTimeoutMs || 10000 }));
+          } catch {
+            searches.push({ title: h.title, hit: false, time: '', ep: null, ongoing: true, error: 'search failed' });
+          }
+        }
+        searchRows.push({ key: e.key, searches });
+      }
+
+      const hotScores = doScoreHot(searchRows, { nowMs: Date.now(), total: Math.max(hotList.length, 1) });
+      for (const e of cmsEntries) {
+        const hs = hotScores.get(e.key);
+        if (hs) {
+          e.coverage = hs.coverage;
+          e.leadScore = hs.leadScore;
+          e.freshnessScore = hs.freshnessScore;
+          e.hotHits = hs.hits;
+        }
+      }
+      stats.deepProbed = cmsEntries.length;
+      stats.playMeasured = played;
+      stats.playable = playable;
+      logger.log(`      深度探测 ${cmsEntries.length}，播放可测 ${played}，达标 ${playable}`);
+
+      // 硬淘汰 + 综合评分
+      const eliminated = doEliminate(entries, { minMbps, requireHot: hotList.length > 0 && stats.hotSource === 'douban' });
+      stats.eliminated = entries.length - eliminated.length;
+      for (const e of eliminated) e.score = doFinalScore(e);
+      // 用新数组替换，不能原地清空——注入的淘汰函数可能返回同一引用
+      entries.splice(0, entries.length, ...eliminated);
+      stats.useScore = true;
+    }
+
+    step(8, '排序归并…');
     const { main, panB } = doRank(entries, {
       topN: runtime.output.topN,
       maxTtfbMs: runtime.output.maxTtfbMs,
+      useScore: stats.useScore === true,
     });
     stats.selected = main.length;
     stats.panB = panB.length;
     logger.log(`      主榜 ${main.length}，网盘/磁力单列 ${panB.length}`);
 
-    step(8, '组装、写入与发布…');
+    step(9, '组装、写入与发布…');
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
     const report = doRender(main, stats);

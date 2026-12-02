@@ -18,6 +18,14 @@ function makeDeps(over = {}) {
     }));
 
   return {
+    // e2e 聚焦主流程装配，深度探测由 pipeline.test.mjs 单独覆盖
+    fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
+    fetchDetail: async () => ({ ok: false, list: [] }),
+    probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail', error: '' }),
+    searchOne: async () => ({ hit: false, time: '', ep: null, ongoing: true, error: '' }),
+    scoreHotSearch: () => new Map(),
+    applyHardElimination: (xs) => xs,
+    computeFinalScore: () => 0,
     fetchSourceList: async () => [{ name: 'S1', url: 'https://s1.com/c.json' }],
     fetchConfig: async () => ({
       config: { spider: 'https://s1.com/spider.jar', sites: [{ key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' }] },

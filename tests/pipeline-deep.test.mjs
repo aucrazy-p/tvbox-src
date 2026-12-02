@@ -1,0 +1,82 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runPipeline, DEFAULTS } from '../daily.mjs';
+
+function baseDeps(over = {}) {
+  const okProbe = (items) => items.map((it) => ({
+    key: it.key, url: it.url, ok: true, status: 200, ttfbMs: 100, bytes: 4096, error: '',
+  }));
+  return {
+    fetchSourceList: async () => [{ name: 'S1', url: 'https://s1.com/c.json' }],
+    fetchConfig: async () => ({
+      config: { spider: 'https://s1.com/spider.jar', sites: [{ key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' }] },
+      via: 'raw',
+    }),
+    checkJars: async (urls) => new Map(urls.map((u) => [u, true])),
+    resolveCspOrigins: async () => ({ resolved: new Map(), stats: {} }),
+    probeAll: okProbe,
+    buildConfig: (entries) => ({ sites: entries.map((e) => ({ key: e.key, name: e.name, api: e.api })) }),
+    publish: async () => ({ ok: true, local: { ok: true }, sftp: null }),
+    logger: { log() {}, warn() {}, error() {} },
+    outDir: mkdtempSync(join(tmpdir(), 'tv-deep-')),
+    ...over,
+  };
+}
+
+const douban = { ok: true, subjects: [
+  { title: '热剧1', episodes_info: '更新至10集' },
+  { title: '热剧2', episodes_info: '更新至20集' },
+] };
+
+test('接入深度探测后 stats 记录热片单、探测数、淘汰数', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.hotSource, 'douban');
+  assert.equal(r.stats.hotList.length, 2);
+  assert.equal(r.stats.deepProbed, 1);
+  assert.equal(r.stats.playMeasured, 1);
+  assert.equal(r.stats.useScore, true);
+});
+
+test('吞吐低于门槛的站被硬淘汰，不入主榜', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    probePlayback: async () => ({ ok: false, mbps: 0.3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'fail', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.ok(r.stats.eliminated >= 1, 'eliminated=' + r.stats.eliminated);
+});
+
+test('热片覆盖为 0 的站被淘汰（豆瓣可用时）', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.selected, 0, '热片覆盖 0 应踢出主榜');
+});
+
+test('豆瓣不可用时降级，不按热片覆盖淘汰', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
+    fetchDetail: async () => ({ ok: false, list: [] }),
+    probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.hotSource, 'fallback');
+  assert.equal(r.stats.eliminated, 0);
+  assert.equal(r.stats.selected, 1, '降级时原站点应保留');
+});
