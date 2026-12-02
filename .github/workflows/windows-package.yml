@@ -1,0 +1,44 @@
+# tvbox-src Windows 免安装包构建
+# 项目铁律：CI 只人工触发（workflow_dispatch），禁 push/tag/schedule/PR 自动触发。
+# 职责：下载并校验 Node → 提取 node.exe → build.mjs 组装 zip → 发 Release 附件。
+name: Windows Portable Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Node v22.22.2 win-x64 and verify SHA256
+        shell: bash
+        run: |
+          curl -fsSL -o node.zip https://nodejs.org/dist/v22.22.2/node-v22.22.2-win-x64.zip
+          curl -fsSL -o SHASUMS256.txt https://nodejs.org/dist/v22.22.2/SHASUMS256.txt
+          grep 'node-v22.22.2-win-x64.zip' SHASUMS256.txt | sha256sum -c -
+
+      - name: Extract node.exe
+        shell: pwsh
+        run: Expand-Archive -LiteralPath node.zip -DestinationPath staging
+
+      - name: Build package zip
+        shell: bash
+        run: |
+          "staging/node-v22.22.2-win-x64/node.exe" --version
+          node pack/windows/build.mjs --node "staging/node-v22.22.2-win-x64/node.exe"
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-v1.0.0
+          name: tvbox-src Windows v1.0.0
+          files: out/windows/tvbox-src-windows-v1.0.0.zip
+          body: |
+            Windows 免安装版：解压后双击 run.bat 即可，自带 Node v22.22.2。
+            产物：out/latest/config.json（FongMi 配置地址填它）。
