@@ -543,6 +543,53 @@ async function readHomeUrlFromConfig(url, fetchJson, depth) {
 }
 
 /**
+ * 从配置对象里挑第一个标准 CMS 接口。
+ * 含 {cateId}/{catePg} 的是网页采集模板，不是 API，必须跳过。
+ */
+function pickCmsApiFromConfig(cfg) {
+  const sites = Array.isArray(cfg && cfg.sites) ? cfg.sites : [];
+  for (const s of sites) {
+    const api = String((s && s.api) || '').trim();
+    if (/^https?:\/\//i.test(api) && !/\{[a-zA-Z]+\}/.test(api)) return api;
+  }
+  return null;
+}
+
+/**
+ * 从 ext 指向的配置里读出真实 CMS api。与 extractOriginFromExt 共用
+ * 同一个 fetchJson（调用方传入带缓存的 getJson），不会重复请求。
+ * 读不到返回 null —— 这类站只能测首页，标为网页采集型。
+ */
+export async function extractCmsApiFromExt(ext, baseUrl, fetchJson, depth = 0) {
+  if (!fetchJson || depth > MAX_EXT_DEPTH) return null;
+
+  if (typeof ext === 'string') {
+    const s = ext.trim();
+    if (!s) return null;
+    if (/^https?:\/\//i.test(s) || /\.json($|[?#])/i.test(s)) {
+      try {
+        const cfg = await fetchJson(/^https?:\/\//i.test(s) ? s : absolutize(s, baseUrl));
+        return pickCmsApiFromConfig(cfg);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  if (ext && typeof ext === 'object' && !Array.isArray(ext) && typeof ext.json === 'string' && ext.json.trim()) {
+    try {
+      const cfg = await fetchJson(absolutize(ext.json, baseUrl));
+      return pickCmsApiFromConfig(cfg);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
  * 从 ext 里提取源站地址。四类形态分派，提取不到返回 null，不猜。
  *
  * 关键区分：ext 指向「配置文件」时（.json 后缀，或 {json:...}），
@@ -621,6 +668,7 @@ export async function resolveCspOrigins(sites, fetchJson) {
     nonCsp: 0,
     unusableHost: 0,
     configHost: 0,
+    apiResolved: 0,
   };
   const pending = [];
 
@@ -666,6 +714,11 @@ export async function resolveCspOrigins(sites, fetchJson) {
         site.sourceUrl || '',
         fetchJson ? getJson : null
       );
+      const api = await extractCmsApiFromExt(
+        site.ext,
+        site.sourceUrl || '',
+        fetchJson ? getJson : null
+      );
 
       let domain = '';
       if (origin) {
@@ -689,7 +742,8 @@ export async function resolveCspOrigins(sites, fetchJson) {
         continue;
       }
 
-      resolved.set(site.key, { origin, domain, pan });
+      resolved.set(site.key, { origin, domain, pan, api, kind: api ? 'cms' : 'web' });
+      if (api) stats.apiResolved++;
       stats.resolvedCount++;
     }
   };
@@ -718,7 +772,17 @@ export function buildProbeTarget(site, cspOrigins) {
   if (/^csp_/.test(api)) {
     const r = cspOrigins && cspOrigins.get(site.key);
     if (!r) return null;
-    return { url: r.origin, kind: 'csp', domain: r.domain, pan: r.pan || null };
+    if (r.api) {
+      const a = r.api;
+      return {
+        url: a + (a.includes('?') ? '&ac=list' : '?ac=list'),
+        kind: 'cms',
+        domain: r.domain,
+        pan: r.pan || null,
+        origin: r.origin,
+      };
+    }
+    return { url: r.origin, kind: 'csp', domain: r.domain, pan: r.pan || null, origin: r.origin };
   }
 
   if (type === 0 || type === 1 || type === 2) {
@@ -1204,7 +1268,15 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
 
     const targets = [];
     for (const [domain, v] of byDomain) {
-      targets.push({ key: 'csp:' + domain, url: v.origin, validate: 'size', kind: 'csp', pan: v.pan, domain });
+      const t = doBuildTarget({ key: '', type: 3, api: 'csp_' }, new Map([['', v]]));
+      targets.push({
+        key: 'csp:' + domain,
+        url: t.url,
+        validate: t.kind === 'cms' ? 'cms' : 'size',
+        kind: t.kind,
+        pan: v.pan,
+        domain,
+      });
     }
     const siteByKey = new Map(sites.map((s) => [s.key, s]));
     for (const s of sites) {

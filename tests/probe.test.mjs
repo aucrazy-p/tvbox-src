@@ -137,3 +137,23 @@ test('结果带回输入的 key，便于回填站点', async () => {
   assert.equal(out[0].key, 'abc');
   assert.equal(out[0].url, 'https://x/');
 });
+
+test('buildProbeTarget 对有真实 API 的 csp 站改为测 CMS 接口', () => {
+  const map = new Map([['k', {
+    origin: 'https://o.com/', domain: 'o.com', pan: null,
+    api: 'https://o.com/api.php/provide/vod/', kind: 'cms',
+  }]]);
+  const t = buildProbeTarget({ key: 'k', type: 3, api: 'csp_XBPQ' }, map);
+  assert.equal(t.kind, 'cms');
+  assert.equal(t.url, 'https://o.com/api.php/provide/vod/?ac=list');
+  assert.equal(t.origin, 'https://o.com/');
+});
+
+test('buildProbeTarget 对无 API 的 csp 站保持测首页并标 web', () => {
+  const map = new Map([['k', {
+    origin: 'https://o.com/', domain: 'o.com', pan: null, api: null, kind: 'web',
+  }]]);
+  const t = buildProbeTarget({ key: 'k', type: 3, api: 'csp_XBPQ' }, map);
+  assert.equal(t.kind, 'csp');
+  assert.equal(t.url, 'https://o.com/');
+});

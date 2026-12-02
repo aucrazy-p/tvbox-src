@@ -152,3 +152,51 @@ test('同一 ext json 只拉取一次', async () => {
   assert.equal(resolved.size, 3);
   assert.equal(calls, 1);
 });
+
+// ── T1: csp 站真实 API 端点识别 ───────────────────────────────
+
+test('extractCmsApiFromExt 从 ext 配置里读出标准 CMS api', async () => {
+  const { extractCmsApiFromExt } = await import('../daily.mjs');
+  const fake = async () => ({ 主页url: 'https://site.com/', sites: [{ api: 'https://site.com/api.php/provide/vod/' }] });
+  assert.equal(
+    await extractCmsApiFromExt('./XBPQ/x.json', BASE, fake),
+    'https://site.com/api.php/provide/vod/'
+  );
+});
+
+test('extractCmsApiFromExt 跳过网页模板型 api（含 {cateId}）', async () => {
+  const { extractCmsApiFromExt } = await import('../daily.mjs');
+  const fake = async () => ({ sites: [{ api: 'https://site.com/vodshow/id/{cateId}/page{catePg}' }] });
+  assert.equal(await extractCmsApiFromExt('./x.json', BASE, fake), null);
+});
+
+test('extractCmsApiFromExt 配置里没有 sites 时返回 null，不猜', async () => {
+  const { extractCmsApiFromExt } = await import('../daily.mjs');
+  const fake = async () => ({ 主页url: 'https://site.com/' });
+  assert.equal(await extractCmsApiFromExt('./x.json', BASE, fake), null);
+});
+
+test('extractCmsApiFromExt 拉取失败返回 null 而不抛错', async () => {
+  const { extractCmsApiFromExt } = await import('../daily.mjs');
+  const fake = async () => { throw new Error('404'); };
+  assert.equal(await extractCmsApiFromExt('./x.json', BASE, fake), null);
+});
+
+test('resolveCspOrigins 结果带回 api 与 kind，供探测目标使用', async () => {
+  let calls = 0;
+  const fake = async (url) => {
+    calls++;
+    if (String(url).includes('web.com')) return { 主页url: 'https://web.com/' };
+    return { 主页url: 'https://site.com/', sites: [{ api: 'https://site.com/api.php/provide/vod/' }] };
+  };
+  const sites = [
+    { key: 'cms1', api: 'csp_XBPQ', ext: './x.json', sourceUrl: BASE },
+    { key: 'web1', api: 'csp_Douban', ext: 'https://web.com/', sourceUrl: BASE },
+  ];
+  const { resolved } = await resolveCspOrigins(sites, fake);
+  assert.equal(resolved.get('cms1').api, 'https://site.com/api.php/provide/vod/');
+  assert.equal(resolved.get('cms1').kind, 'cms');
+  assert.equal(resolved.get('web1').api, null);
+  assert.equal(resolved.get('web1').kind, 'web');
+  assert.ok(calls <= 2, '同一个 ext 不应重复拉取多次，calls=' + calls);
+});
