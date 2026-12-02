@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, DEFAULTS, rankAndSelect } from '../daily.mjs';
+import { runPipeline, DEFAULTS, rankAndSelect, resolveCspOrigins, matchHost } from '../daily.mjs';
 
 function deps(over = {}) {
   return {
@@ -59,7 +59,57 @@ test('rankAndSelect 入口也过滤 blockedHosts（双保险）', () => {
   assert.equal(blocked[0].key, 'a');
 });
 
-test('DEFAULTS.filter 默认空黑名单且 suspiciousWarnOnly=true', () => {
-  assert.deepEqual(DEFAULTS.filter.blockedHosts, []);
+test('DEFAULTS.filter 默认黑名单含 7moor 木马域名，suspiciousWarnOnly=true', () => {
   assert.equal(DEFAULTS.filter.suspiciousWarnOnly, true);
+  assert.ok(
+    DEFAULTS.filter.blockedHosts.some((p) => matchHost('fs-im-kefu.7moor-fs1.com', p)),
+    '应匹配 fs-im-kefu.7moor-fs1.com'
+  );
+  assert.ok(
+    DEFAULTS.filter.blockedHosts.some((p) => matchHost('www.7moor.com', p)),
+    '应匹配 www.7moor.com'
+  );
+  // 正常影视源域不受影响
+  assert.ok(!DEFAULTS.filter.blockedHosts.some((p) => matchHost('caiji.dbzy5.com', p)));
+});
+
+test('ext 拉取与 jar 检测都过 blockedHosts（2026-12-02 7moor 事件加固）', async () => {
+  const rt = structuredClone(DEFAULTS);
+  rt.filter = { blockedHosts: ['evil.com'], suspiciousWarnOnly: true };
+  const fetchUrls = [];
+  const jarUrls = [];
+  const r = await runPipeline(rt, deps({
+    fetchConfig: async (url) => {
+      fetchUrls.push(url);
+      if (url.includes('evil.com')) throw new Error('MUST NOT FETCH ' + url);
+      return {
+        config: {
+          spider: 'https://s1.com/spider.jar',
+          sites: [
+            { key: 'A', name: 'A站', type: 0, api: 'https://safe.com/api' },
+            { key: 'C', name: 'C站', type: 3, api: 'csp_Foo', ext: 'https://evil.com/ext.json' },
+            { key: 'D', name: 'D站', type: 0, api: 'https://safe2.com/api', jar: 'https://evil.com/spider.jar' },
+          ],
+        },
+        via: 'raw',
+      };
+    },
+    checkJars: async (urls) => {
+      jarUrls.push(...urls);
+      if (urls.some((u) => u.includes('evil.com'))) throw new Error('MUST NOT CHECK JAR ' + urls.join(','));
+      return new Map(urls.map((u) => [u, true]));
+    },
+    resolveCspOrigins, // 用真实现，验证 fetchJson 守卫
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.ok(
+    !fetchUrls.some((u) => u.includes('evil.com')),
+    'evil.com 不应被实际拉取，实际: ' + JSON.stringify(fetchUrls)
+  );
+  assert.ok(
+    !jarUrls.some((u) => u.includes('evil.com')),
+    'evil.com jar 不应被实际检测，实际: ' + JSON.stringify(jarUrls)
+  );
+  assert.ok(r.stats.jarsBlocked >= 1, '应记录被黑名单拦掉的 jar 数');
+  assert.ok(fetchUrls.some((u) => u.includes('s1.com')), '主配置照常拉取');
 });

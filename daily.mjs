@@ -24,11 +24,25 @@ export const DEFAULTS = {
       { name: '老刘备', url: 'https://raw.liucn.cc/box/m.json' },
       { name: '饭太硬', url: 'http://www.xn--sss604efuw.net/tv' },
     ],
+    // LunaTV-config：69 个标准 CMS 采集 API，剔除🔞后直接进探测管线（spec N1）
+    luna: {
+      enabled: true,
+      url: 'https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json',
+      includeAdult: false,
+    },
+    // awesome-zhuiju-free：人工精选 TVBox 配置地址清单（spec N2）
+    zhuiju: {
+      enabled: true,
+      url: 'https://raw.githubusercontent.com/laoma528/awesome-zhuiju-free/main/resources/resources.json',
+      includeAdult: false,
+    },
     retries: 2,
     lastGoodDir: 'out/last-good',
   },
   output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30 },
-  filter: { blockedHosts: [], suspiciousWarnOnly: true },
+  // 默认黑名单：已知被安全软件标记的恶意/滥用域名（2026-12-02 用户安全软件拦截
+  // fs-im-kefu.7moor-fs1.com——木马 spider 挂在七陌客服文件 CDN 上，jar 检测触发）
+  filter: { blockedHosts: ['7moor.com', '7moor-fs1.com'], suspiciousWarnOnly: true },
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
   play: {
     enabled: true,
@@ -243,10 +257,6 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     }
   }
 
-  if (rows.length === 0) {
-    throw new Error('SourceListEmpty: 所有源列表分页均未解析到线路。' + failures.join(' | '));
-  }
-
   const seen = new Set();
   const out = [];
   for (const r of rows) {
@@ -267,7 +277,172 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     const name = (e && e.name) || url.split('/').filter(Boolean).pop() || url;
     out.push({ name, url });
   }
+
+  // LunaTV-config 裸 API：合成伪配置，走 step2 内联通道，跳过抓配置→解密→提取（spec new-feeds §L1）
+  if (runtime?.source?.luna?.enabled !== false) {
+    const url = String(runtime?.source?.luna?.url || DEFAULTS.source.luna.url).trim();
+    try {
+      const res = await fetchImpl(url, {
+        headers: { 'User-Agent': UA_BROWSER },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const cfg = lunaToConfig(JSON.parse(await res.text()), {
+        includeAdult: runtime?.source?.luna?.includeAdult === true,
+      });
+      if (!cfg.sites.length) throw new Error('无可用API');
+      if (!seen.has(url)) {
+        seen.add(url);
+        out.push({ name: 'LunaTV', url, config: cfg });
+      }
+    } catch (e) {
+      failures.push(`luna ${url} -> ${e.message}`);
+    }
+  }
+
+  // awesome-zhuiju-free 精选配置清单 → 常规配置源（spec new-feeds §L2）
+  if (runtime?.source?.zhuiju?.enabled !== false) {
+    const url = String(runtime?.source?.zhuiju?.url || DEFAULTS.source.zhuiju.url).trim();
+    try {
+      const res = await fetchImpl(url, {
+        headers: { 'User-Agent': UA_BROWSER },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list = parseZhuijuResources(JSON.parse(await res.text()), {
+        includeAdult: runtime?.source?.zhuiju?.includeAdult === true,
+      });
+      for (const e2 of list) {
+        if (seen.has(e2.url)) continue;
+        seen.add(e2.url);
+        out.push(e2);
+      }
+    } catch (e) {
+      failures.push(`zhuiju ${url} -> ${e.message}`);
+    }
+  }
+
+  // 空判定放在全部 feed 合并之后：juwanhezi 挂了但其他 feed 可用时不再误停（spec §L4）
+  if (out.length === 0) {
+    throw new Error('SourceListEmpty: 源列表与全部补充 feed 均未解析到可用源。' + failures.join(' | '));
+  }
   return out;
+}
+
+/**
+ * LunaTV-config 的 api_site → 标准 TVBox config（合成伪配置，走内联通道）。
+ * 剔除：🔞 前缀（includeAdult 可放开）、disabled、非 http(s) api。
+ * _comment 保留为 remark 字段，供 report 人工参考。
+ * @param {object|null} lunaJson
+ * @param {{includeAdult?: boolean}} [opts]
+ * @returns {{sites: object[]}}
+ */
+export function lunaToConfig(lunaJson, opts = {}) {
+  const includeAdult = opts.includeAdult === true;
+  const sites = [];
+  const map = lunaJson && typeof lunaJson === 'object' ? lunaJson.api_site : null;
+  if (map && typeof map === 'object') {
+    for (const [host, s] of Object.entries(map)) {
+      if (!s || typeof s !== 'object') continue;
+      const api = typeof s.api === 'string' ? s.api.trim() : '';
+      const name = typeof s.name === 'string' ? s.name.trim() : '';
+      if (!api || !/^https?:\/\//i.test(api)) continue;
+      if (!includeAdult && name.startsWith('🔞')) continue;
+      if (s.disabled === true) continue;
+      sites.push({
+        key: 'luna_' + host,
+        name: name || host,
+        type: 0,
+        api,
+        remark: typeof s._comment === 'string' ? s._comment.trim() : undefined,
+      });
+    }
+  }
+  return { sites };
+}
+
+/** 成人关键词：名称或 tags 命中即剔除 */
+const ADULT_HINTS = ['伦理', '18+', '成人', '午夜'];
+
+/**
+ * awesome-zhuiju-free 的 resources.json → 源列表条目。
+ * 只取 tvbox_config 分类；剔除 removed、成人、非法 url。
+ * @param {object|null} zhuijuJson
+ * @param {{includeAdult?: boolean}} [opts]
+ * @returns {Array<{name: string, url: string}>}
+ */
+export function parseZhuijuResources(zhuijuJson, opts = {}) {
+  const includeAdult = opts.includeAdult === true;
+  const list = zhuijuJson && Array.isArray(zhuijuJson.resources) ? zhuijuJson.resources : [];
+  const out = [];
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue;
+    if (r.category !== 'tvbox_config') continue;
+    if (r.verification && r.verification.status === 'removed') continue;
+    const url = typeof r.url === 'string' ? r.url.trim() : '';
+    if (!/^https?:\/\//i.test(url)) continue;
+    const name = typeof r.name === 'string' ? r.name.trim() : url;
+    const hay = [name, ...(Array.isArray(r.tags) ? r.tags.map(String) : [])].join(' ');
+    if (!includeAdult && ADULT_HINTS.some((k) => hay.includes(k))) continue;
+    out.push({ name, url });
+  }
+  return out;
+}
+
+/**
+ * 识别多仓配置并展开一层子源。普通配置（含 sites）返回 null。
+ * 形状：TVBox 多仓 { urls: [{name,url}] } 或 { storeHouse: [{sourceName,sourceUrl}] }。
+ * @param {object|null} config
+ * @param {{maxSubs?: number}} [opts]
+ * @returns {Array<{name: string, url: string}>|null}
+ */
+export function expandWarehouse(config, opts = {}) {
+  const maxSubs = Number(opts.maxSubs) || 20;
+  if (!config || typeof config !== 'object') return null;
+  if (Array.isArray(config.sites)) return null;
+
+  const raw = Array.isArray(config.urls)
+    ? config.urls.map((u) => (u && typeof u === 'object' ? { name: u.name, url: u.url } : null))
+    : Array.isArray(config.storeHouse)
+      ? config.storeHouse.map((u) => (u && typeof u === 'object' ? { name: u.sourceName, url: u.sourceUrl } : null))
+      : null;
+  if (!raw) return null;
+
+  const out = [];
+  for (const r of raw) {
+    const url = r && typeof r.url === 'string' ? r.url.trim() : '';
+    if (!/^https?:\/\//i.test(url)) continue;
+    const name = (r && typeof r.name === 'string' && r.name.trim()) || url;
+    out.push({ name, url });
+    if (out.length >= maxSubs) break;
+  }
+  return out;
+}
+
+/**
+ * 最终排名结果 → LunaTV api_site 格式（供自部署 LunaTV 订阅）。
+ * 只收 CMS 站（非 csp、api 为 http(s)、无 jar）；同域只留排名靠前者。
+ * @param {Array<{name?, domain?, type?, api?, jar?}>} rankedEntries
+ * @returns {{cache_time: number, api_site: object}}
+ */
+export function toLunaApiSite(rankedEntries) {
+  const apiSite = {};
+  for (const e of Array.isArray(rankedEntries) ? rankedEntries : []) {
+    if (!e || typeof e !== 'object') continue;
+    if (e.type === 3) continue;
+    if (e.jar) continue;
+    const api = typeof e.api === 'string' ? e.api.trim() : '';
+    if (!/^https?:\/\//i.test(api)) continue;
+    let domain = typeof e.domain === 'string' ? e.domain.toLowerCase() : '';
+    if (!domain) domain = safeHost(api);
+    if (!domain || apiSite[domain]) continue;
+    apiSite[domain] = {
+      name: e.name || domain,
+      api,
+      detail: new URL(api).origin,
+    };
+  }
+  return { cache_time: 7200, api_site: apiSite };
 }
 
 // ───────────────────────── S3 配置拉取与解码 ─────────────────────────
@@ -2097,10 +2272,40 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         while (cursor < sources.length) {
           const src = sources[cursor++];
           try {
-            const { config, via } = await doFetchConfig(src.url, undefined, {
-              retries: runtime.source?.retries ?? 0,
-              lastGoodDir: runtime.source?.lastGoodDir || '',
-            });
+            let config, via;
+            if (src.config) {
+              // LunaTV 等合成伪配置：fetchSourceList 已备好，跳过拉取（spec new-feeds §L4）
+              config = src.config;
+              via = 'inline';
+            } else {
+              ({ config, via } = await doFetchConfig(src.url, undefined, {
+                retries: runtime.source?.retries ?? 0,
+                lastGoodDir: runtime.source?.lastGoodDir || '',
+              }));
+            }
+
+            // 多仓配置展开一层子源，失败只计入 failures（spec new-feeds §L3）
+            const subs = expandWarehouse(config);
+            if (subs) {
+              let okN = 0;
+              for (const s2 of subs) {
+                try {
+                  const r2 = await doFetchConfig(s2.url, undefined, {
+                    retries: runtime.source?.retries ?? 0,
+                    lastGoodDir: runtime.source?.lastGoodDir || '',
+                  });
+                  if (expandWarehouse(r2.config)) continue; // 只展开一层
+                  configs.push({ url: s2.url, name: `${src.name}/${s2.name}`, config: r2.config });
+                  okN++;
+                } catch (e2) {
+                  failures.push(`${src.name}/${s2.name}: ${e2.message}`);
+                }
+              }
+              stats.warehouseSubs = (stats.warehouseSubs || 0) + okN;
+              if (verbose) logger.log(`      OK  ${src.name} 多仓展开 ${okN}/${subs.length}`);
+              continue;
+            }
+
             configs.push({ url: src.url, name: src.name, config });
             if (via === 'cached') stats.cachedConfigs = (stats.cachedConfigs || 0) + 1;
             if (verbose) logger.log(`      OK  ${src.name} (${via})`);
@@ -2124,16 +2329,26 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     stats.skippedConfigs = collectStats.skippedConfigs;
     logger.log(`      站点 ${sites.length}（跳过配置 ${collectStats.skippedConfigs}）`);
 
+    // A 类黑名单提前定义：jar 检测、ext 拉取、测速目标三处共用（2026-12-02 7moor 事件加固）
+    const blockedHosts = Array.isArray(runtime?.filter?.blockedHosts) ? runtime.filter.blockedHosts : [];
+
     step(4, 'jar 可达性检测…');
-    const jarUrls = [...new Set(sites.map((s) => s.jar).filter(Boolean))];
+    const allJarUrls = [...new Set(sites.map((s) => s.jar).filter(Boolean))];
+    // 木马 spider 可能挂在被安全软件标记的域名上（如 7moor CDN），检测前先过黑名单
+    const jarUrls = allJarUrls.filter((u) => !isBlocked(u, blockedHosts));
+    stats.jarsBlocked = allJarUrls.length - jarUrls.length;
     const jarOk = await doCheckJars(jarUrls);
     const deadJarCount = [...jarOk.values()].filter((v) => !v).length;
     stats.jars = jarUrls.length;
     stats.deadJars = deadJarCount;
-    logger.log(`      jar ${jarUrls.length} 个，不可达 ${deadJarCount} 个`);
+    logger.log(
+      `      jar ${jarUrls.length} 个，不可达 ${deadJarCount} 个` +
+        (stats.jarsBlocked ? `，黑名单拦掉 ${stats.jarsBlocked} 个` : '')
+    );
 
     step(5, 'csp 源站提取…');
     const fetchJson = async (url) => {
+      if (isBlocked(url, blockedHosts)) throw new Error('blocked host: ' + safeHost(url));
       const { config } = await doFetchConfig(url);
       return config;
     };
@@ -2174,8 +2389,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         domain: safeHost(t.url),
       });
     }
-    // A · 黑名单在测速前过滤，省掉无意义的请求
-    const blockedHosts = Array.isArray(runtime?.filter?.blockedHosts) ? runtime.filter.blockedHosts : [];
+    // A · 黑名单在测速前过滤，省掉无意义的请求（blockedHosts 已在 step 4 前定义）
     const beforeFilter = targets.length;
     const filteredTargets = targets.filter((t) => !isBlocked(t.url, blockedHosts));
     stats.blocked = beforeFilter - filteredTargets.length;
@@ -2338,6 +2552,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     writeFileSync(join(runDir, 'report.md'), report);
     writeFileSync(join(runDir, 'sources.txt'), sourcesTxt);
 
+    // LunaTV 订阅导出：只含通过探测的 CMS 站（spec new-feeds §L6）
+    const lunaExport = toLunaApiSite(main);
+    stats.lunaSites = Object.keys(lunaExport.api_site).length;
+    writeFileSync(join(runDir, 'luna.json'), JSON.stringify(lunaExport, null, 2));
+
     try {
       const latest = join(outDir, 'latest');
       if (existsSync(latest)) unlinkSync(latest);
@@ -2348,6 +2567,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
 
     const pub = await doPublish(runtime, {
       'config.json': JSON.stringify(config, null, 2),
+      'luna.json': JSON.stringify(lunaExport, null, 2),
       'report.md': report,
     });
     if (pub.local && pub.local.ok === false) {

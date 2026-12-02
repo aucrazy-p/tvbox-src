@@ -5,6 +5,16 @@
       { "name": "老刘备", "url": "https://raw.liucn.cc/box/m.json" },
       { "name": "饭太硬", "url": "http://www.xn--sss604efuw.net/tv" }
     ],
+    "luna": {
+      "enabled": true,
+      "url": "https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json",
+      "includeAdult": false
+    },
+    "zhuiju": {
+      "enabled": true,
+      "url": "https://raw.githubusercontent.com/laoma528/awesome-zhuiju-free/main/resources/resources.json",
+      "includeAdult": false
+    },
     "retries": 2,
     "lastGoodDir": "out/last-good"
   },
@@ -14,7 +24,7 @@
     "keepRuns": 30
   },
   "filter": {
-    "blockedHosts": [],
+    "blockedHosts": ["7moor.com", "7moor-fs1.com"],
     "suspiciousWarnOnly": true
   },
   "probe": {

@@ -64,7 +64,10 @@ test('单仓页与多仓页都抓，合并去重', async () => {
     hits.push(u);
     return { ok: true, status: 200, text: async () => (u.includes('type=many') ? manyHtml : HTML) };
   };
-  const list = await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist' } }, fake);
+  const list = await fetchSourceList(
+    { source: { listUrl: 'https://h.com/jsonlist', luna: { enabled: false }, zhuiju: { enabled: false } } },
+    fake
+  );
   assert.equal(hits.length, 2);
   assert.ok(hits[1].endsWith('?type=many'));
   assert.ok(list.some((x) => x.url === 'https://example.com/many.json'));
@@ -87,7 +90,10 @@ test('已带 type 参数的地址不重复追加分页', async () => {
     hits.push(u);
     return { ok: true, status: 200, text: async () => HTML };
   };
-  await fetchSourceList({ source: { listUrl: 'https://h.com/jsonlist?type=many' } }, fake);
+  await fetchSourceList(
+    { source: { listUrl: 'https://h.com/jsonlist?type=many', luna: { enabled: false }, zhuiju: { enabled: false } } },
+    fake
+  );
   assert.deepEqual(hits, ['https://h.com/jsonlist?type=many']);
 });
 
