@@ -19,9 +19,33 @@ jobs:
       - name: Download Node v22.22.2 win-x64 and verify SHA256
         shell: bash
         run: |
-          curl -fsSL -o node.zip https://nodejs.org/dist/v22.22.2/node-v22.22.2-win-x64.zip
-          curl -fsSL -o SHASUMS256.txt https://nodejs.org/dist/v22.22.2/SHASUMS256.txt
-          grep 'node-v22.22.2-win-x64.zip' SHASUMS256.txt | sha256sum -c -
+          # nodejs.org（Fastly CDN）在 runner 上偶发连接重置（2026-12-02 CI exit 56）：
+          # 官方源重试 3 次，全部失败换 npmmirror 镜像；无论哪条路径，都做 SHA256 校验。
+          NODE_VER=v22.22.2
+          NODE_ZIP=node-v22.22.2-win-x64.zip
+
+          fetch_with_retry() {  # $1=输出文件 $2=完整URL，重试3次
+            local out="$1" url="$2" i
+            for i in 1 2 3; do
+              if curl -fsSL --retry 2 --retry-delay 3 -o "$out" "$url"; then return 0; fi
+              echo "attempt $i failed for $url, retrying..."
+              sleep 3
+            done
+            return 1
+          }
+
+          if ! fetch_with_retry node.zip "https://nodejs.org/dist/${NODE_VER}/${NODE_ZIP}"; then
+            echo "official dist unreachable, falling back to npmmirror..."
+            fetch_with_retry node.zip "https://npmmirror.com/mirrors/node/${NODE_VER}/${NODE_ZIP}" \
+              || { echo "FATAL: both nodejs.org and npmmirror failed"; exit 1; }
+          fi
+
+          # 校验文件优先官方源；官方不可达时用镜像的 SHASUMS256.txt（同一份哈希清单）
+          if ! fetch_with_retry SHASUMS256.txt "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt"; then
+            fetch_with_retry SHASUMS256.txt "https://npmmirror.com/mirrors/node/${NODE_VER}/SHASUMS256.txt" \
+              || { echo "FATAL: cannot obtain SHASUMS256.txt"; exit 1; }
+          fi
+          grep "${NODE_ZIP}" SHASUMS256.txt | sha256sum -c -
 
       - name: Extract node.exe
         shell: pwsh

@@ -169,3 +169,13 @@ test('workflow 在 windows runner 构建并用 action-gh-release 发布', () => 
   assert.match(yml, /softprops\/action-gh-release/);
   assert.match(yml, /tvbox-src-windows-v/);
 });
+
+test('workflow Node 下载有重试与镜像回退（2026-12-02 CI 连接重置加固）', () => {
+  const yml = read('.github/workflows/windows-package.yml');
+  // 官方源重试（连接重置为瞬态故障，重试即可恢复）
+  assert.match(yml, /nodejs\.org/, '应保留 nodejs.org 官方源');
+  assert.match(yml, /npmmirror\.com/, '应有 npmmirror 镜像回退');
+  assert.match(yml, /for\s+\w+\s+in\s+1\.\.3|for\s+\w+\s+in\s+\$\(seq|retries|RETRY/i, '应有重试循环');
+  // SHA256 校验在两条路径上都存在
+  assert.match(yml, /sha256sum\s+-c/, '镜像下载也必须过校验');
+});
