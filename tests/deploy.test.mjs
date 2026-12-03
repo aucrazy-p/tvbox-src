@@ -65,9 +65,18 @@ test('systemd service 用 oneshot + 超时，timer 有 Persistent', () => {
   const svc = read('deploy/tvbox.service');
   const timer = read('deploy/tvbox.timer');
   assert.match(svc, /Type=oneshot/);
-  assert.match(svc, /TimeoutStartSec=900/);
+  // 深探池 88 站 + 站点并发 4，单次运行可能超过 15 分钟，超时放宽到 30 分钟
+  assert.match(svc, /TimeoutStartSec=1800/);
   assert.match(timer, /Persistent=true/);
   assert.match(timer, /OnCalendar/);
+});
+
+test('安装脚本会尝试装 ffmpeg（清晰度 B 兜底），失败不致命', () => {
+  const sh = read('deploy/install.sh');
+  assert.match(sh, /apt-get install -y ffmpeg/);
+  assert.match(sh, /install_ffmpeg/);
+  // 非致命：失败只 warn 并 return 0
+  assert.match(sh, /ffmpeg 安装失败[\s\S]{0,80}return 0/);
 });
 
 test('菜单脚本含状态/启动/停止/运行/日志/配置/测试/卸载八项', () => {

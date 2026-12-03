@@ -1,0 +1,56 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFeatured, buildMrbone } from '../daily.mjs';
+
+const featured = {
+  enabled: true,
+  key: 'mrbone-douban',
+  name: 'Mr.Bone·豆瓣',
+  type: 3,
+  api: 'csp_Douban',
+  jar: 'http://w.junce.dpdns.org/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb',
+  searchable: 0,
+  quickSearch: 0,
+};
+
+test('appendFeatured 把豆瓣站追加到末尾且不改动原有站点', () => {
+  const sites = [{ key: 'a', name: 'A', type: 1, api: 'https://a.com/api' }];
+  const r = appendFeatured(sites, featured);
+  assert.equal(r.added, true);
+  assert.equal(r.sites.length, 2);
+  assert.deepEqual(r.sites[0], sites[0]);
+  assert.equal(r.sites[1].key, 'mrbone-douban');
+  assert.equal(r.sites[1].api, 'csp_Douban');
+  assert.equal(r.sites[1].jar, featured.jar);
+});
+
+test('appendFeatured enabled=false 时不追加', () => {
+  const sites = [{ key: 'a' }];
+  const r = appendFeatured(sites, { ...featured, enabled: false });
+  assert.equal(r.added, false);
+  assert.equal(r.sites.length, 1);
+});
+
+test('appendFeatured key 与已有站点冲突时不追加并给出原因', () => {
+  const sites = [{ key: 'mrbone-douban', name: 'x', type: 1, api: 'https://x.com' }];
+  const r = appendFeatured(sites, featured);
+  assert.equal(r.added, false);
+  assert.equal(r.reason, 'duplicate-key');
+  assert.equal(r.sites.length, 1);
+});
+
+test('appendFeatured api 或 jar 为空时不追加', () => {
+  const sites = [];
+  assert.equal(appendFeatured(sites, { ...featured, api: '' }).added, false);
+  assert.equal(appendFeatured(sites, { ...featured, jar: '' }).added, false);
+});
+
+test('buildMrbone 生成 FongMi 多仓格式，末尾斜杠自动去掉', () => {
+  const r = buildMrbone('https://fm.785211.xyz/', 'Mr.Bone');
+  assert.deepEqual(r, { urls: [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }] });
+});
+
+test('buildMrbone publicBaseUrl 为空时返回 null', () => {
+  assert.equal(buildMrbone('', 'Mr.Bone'), null);
+  assert.equal(buildMrbone(undefined, 'Mr.Bone'), null);
+});

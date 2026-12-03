@@ -34,7 +34,7 @@ const douban = { ok: true, subjects: [
 test('接入深度探测后 stats 记录热片单、探测数、淘汰数', async () => {
   const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
     fetchDoubanHot: async () => douban,
-    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
     probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
   }));
@@ -49,7 +49,7 @@ test('接入深度探测后 stats 记录热片单、探测数、淘汰数', asyn
 test('吞吐低于门槛的站被硬淘汰，不入主榜', async () => {
   const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
     fetchDoubanHot: async () => douban,
-    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
     probePlayback: async () => ({ ok: false, mbps: 0.3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'fail', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
   }));
@@ -57,10 +57,14 @@ test('吞吐低于门槛的站被硬淘汰，不入主榜', async () => {
   assert.ok(r.stats.eliminated >= 1, 'eliminated=' + r.stats.eliminated);
 });
 
-test('热片覆盖为 0 的站被淘汰（豆瓣可用时）', async () => {
+test('热片覆盖为 0 的站被淘汰（豆瓣可用且样本 >=5 部）', async () => {
+  const douban5 = {
+    ok: true,
+    subjects: Array.from({ length: 5 }, (_, i) => ({ title: `热剧${i + 1}`, episodes_info: '更新至10集' })),
+  };
   const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
-    fetchDoubanHot: async () => douban,
-    fetchDetail: async () => ({ ok: true, list: [{ name: '热剧1', m3u8: 'https://p.com/a.m3u8' }] }),
+    fetchDoubanHot: async () => douban5,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
     probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
   }));
@@ -68,10 +72,26 @@ test('热片覆盖为 0 的站被淘汰（豆瓣可用时）', async () => {
   assert.equal(r.stats.selected, 0, '热片覆盖 0 应踢出主榜');
 });
 
-test('豆瓣不可用时降级，不按热片覆盖淘汰', async () => {
+test('热片样本不足 5 部时不按覆盖淘汰（避免误杀）', async () => {
+  const few = { ok: true, subjects: [{ title: '热剧1', episodes_info: '更新至10集' }] };
   const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => few,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    // 一条热片都没搜到：旧逻辑会按覆盖 0 淘汰
+    searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.hotSource, 'douban');
+  assert.equal(r.stats.selected, 1, '热片样本不足时不应按覆盖淘汰');
+});
+
+test('豆瓣不可用时降级，不按热片覆盖淘汰', async () => {
+  const rt = structuredClone(DEFAULTS);
+  rt.play.requirePlayable = false; // 本条只验降级逻辑，不验播放门槛
+  const r = await runPipeline(rt, baseDeps({
     fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
-    fetchDetail: async () => ({ ok: false, list: [] }),
+    fetchPlayUrl: async () => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error: '无' }),
     probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
   }));

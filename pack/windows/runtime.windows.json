@@ -8,18 +8,32 @@
     "retries": 2,
     "lastGoodDir": "out/last-good"
   },
-  "output": { "topN": 66, "maxTtfbMs": 8000, "keepRuns": 30 },
+  "output": { "topN": 66, "maxTtfbMs": 8000, "keepRuns": 30, "configName": "Mr.Bone" },
   "filter": { "blockedHosts": ["7moor.com", "7moor-fs1.com"], "suspiciousWarnOnly": true },
   "probe": { "concurrency": 16, "timeoutMs": 8000, "budgetMs": 360000 },
   "play": {
     "enabled": true,
-    "deepProbeN": 40,
+    "deepProbeN": 88,
     "hotListSize": 10,
     "minMbps": 0.8,
+    "concurrency": 4,
+    "requirePlayable": true,
     "searchTimeoutMs": 10000,
-    "playbackTimeoutMs": 8000
+    "playbackTimeoutMs": 8000,
+    "ffprobe": { "enabled": false, "path": "ffprobe", "timeoutMs": 5000, "maxBytes": 262144 }
+  },
+  "featured": {
+    "enabled": true,
+    "key": "mrbone-douban",
+    "name": "Mr.Bone·豆瓣",
+    "type": 3,
+    "api": "csp_Douban",
+    "jar": "http://w.junce.dpdns.org/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb",
+    "searchable": 0,
+    "quickSearch": 0
   },
   "publish": {
+    "publicBaseUrl": "",
     "local": { "enabled": false, "dir": "" },
     "sftp": {
       "enabled": false,

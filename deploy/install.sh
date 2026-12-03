@@ -69,7 +69,21 @@ install_code() {
   # git 权限位漂移（mode 100644→100755），下次 git pull 会被误判为本地修改挡合并。
 }
 
-# ── 3. systemd + 菜单 ────────────────────────────────────────────
+# ── 3. ffmpeg（可选，用于清晰度兜底；失败只告警） ────────────────
+install_ffmpeg() {
+  if command -v ffprobe >/dev/null 2>&1; then
+    say "ffprobe 已存在（$(ffprobe -version 2>/dev/null | head -1)），跳过"
+    return 0
+  fi
+  say "安装 ffmpeg（清晰度检测 B 方案，非必需）…"
+  apt-get install -y ffmpeg >/dev/null 2>&1 || {
+    warn "ffmpeg 安装失败，清晰度只做 HLS RESOLUTION 解析（不影响运行）"
+    return 0
+  }
+  say "ffmpeg 安装完成：$(ffprobe -version 2>/dev/null | head -1)"
+}
+
+# ── 4. systemd + 菜单 ────────────────────────────────────────────
 install_systemd() {
   say "安装 systemd 单元与菜单命令…"
   cp "$UNIT_SRC/tvbox.service" /etc/systemd/system/tvbox.service
@@ -81,7 +95,7 @@ install_systemd() {
   say "定时器已启用（每天 06:00，Persistent=true）"
 }
 
-# ── 4. 打印路径 ──────────────────────────────────────────────────
+# ── 5. 打印路径 ──────────────────────────────────────────────────
 print_result() {
   local dir
   dir=$(node -e '
@@ -113,5 +127,6 @@ print_result() {
 
 install_node
 install_code
+install_ffmpeg
 install_systemd
 print_result

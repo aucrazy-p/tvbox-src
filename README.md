@@ -6,9 +6,11 @@
 
 - 单文件 `daily.mjs`，**零第三方依赖**，Node 18+ 即可运行
 - 连通性 ≠ 播放性：排名依据真实 m3u8 分片吞吐（低于 0.8 Mbps 硬淘汰），不是接口响应快慢
+- **无播放证据不进榜**：没测到真实速率的站一律不凑数，验证不足 66 就少发，报告写明缺口
+- **清晰度检测**：HLS `RESOLUTION` 优先，缺失时用 ffprobe 抽样兜底；480p 按 0.88 折算总分
 - 热度对照豆瓣热播榜，完结老片不计时效分
 - A/B 主机安全：`filter.blockedHosts` 硬过滤 + 可疑特征只标不删
-- 214+ 测试全绿，纯函数分层（抓取/解码/探测/播放/评分/过滤/发布）
+- 284+ 测试全绿，纯函数分层（抓取/解码/探测/播放/评分/过滤/发布）
 
 ## 使用方式
 
@@ -36,6 +38,17 @@ curl -fsSL https://raw.githubusercontent.com/aucrazy-p/tvbox-src/main/deploy/ins
 
 典型流程：装完 → `tvbox config` 填发布目录（1Panel 网站根目录）→ `tvbox run` →
 FongMi 配置地址填 `https://<你的域名>/config.json`。
+
+**建议用多仓地址订阅**（FongMi 才会显示自定义名字）：
+
+```
+https://<你的域名>/mrbone.json
+```
+
+`mrbone.json` 内容形如 `{"urls":[{"name":"Mr.Bone","url":".../config.json"}]}`。
+单仓 `config.json` 顶层的 `name` FongMi 不读（源码 `VodConfig.parseConfig` 只认
+logo/assrt/notice/danmaku），订阅名是本地添加时写入数据库的，所以只能靠多仓的
+`urls[].name` 携带。生成条件：`publish.publicBaseUrl` 非空。
 
 **已装机器的日常更新**（`git pull` 只更新代码，菜单命令是安装时的副本，要一起刷新）：
 
@@ -71,18 +84,23 @@ node daily.mjs --help                  # 帮助
 | 段 | 关键字段 | 说明 |
 |---|---|---|
 | `source` | `extraUrls` / `retries` / `lastGoodDir` | 额外配置源、瞬态错重试次数、上次成功缓存目录 |
-| `output` | `topN` / `maxTtfbMs` / `keepRuns` | 主榜条数（66）、接口超时、历史目录保留数 |
+| `output` | `topN` / `maxTtfbMs` / `keepRuns` / `configName` | 主榜条数（66）、接口超时、历史目录保留数、多仓显示名 |
 | `probe` | `concurrency` / `timeoutMs` | 探测并发与超时 |
-| `play` | `minMbps` / `deepProbeN` | 播放测速硬淘汰线（0.8 Mbps）、深度探测站点数 |
+| `play` | `minMbps` / `deepProbeN` / `concurrency` / `requirePlayable` | 吞吐硬淘汰线（0.8）、深探候选池（88）、站间并发（4）、无播放证据不进榜 |
+| `play.ffprobe` | `enabled` / `path` / `timeoutMs` / `maxBytes` | 清晰度 B 兜底；没装 ffprobe 自动降级为只读 RESOLUTION |
+| `featured` | `enabled` / `api` / `jar` | 豆瓣综合首页（`csp_Douban` 第三方 jar，md5 已钉死）；不计入 topN，可一键关 |
 | `filter` | `blockedHosts` / `suspiciousWarnOnly` | 主机黑名单、可疑扫描只标不删 |
-| `publish` | `local` / `sftp` | 发布到本机 web 目录 / SFTP（密钥字段绝不入库） |
+| `publish` | `publicBaseUrl` / `local` / `sftp` / `ftp` | 多仓地址前缀、本机 web 目录、SFTP、FTP |
 
-产物：`out/<时间戳>/config.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
+产物：`out/<时间戳>/config.json + mrbone.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
+
+`report.md` 的「清晰度」列取 `RESOLUTION` 或 ffprobe 的高度；未测到写「未知」。
+「未凑满 topN 缺口」> 0 说明本次验证通过的站不足 66 个，程序不会用未验证站补位。
 
 ## 开发与测试
 
 ```bash
-node --test tests/*.test.mjs     # 全量测试（231+ 用例）
+node --test tests/*.test.mjs     # 全量测试（284+ 用例）
 node pack/windows/build.mjs --node <node.exe路径>   # 本地组装 Windows 包
 ```
 

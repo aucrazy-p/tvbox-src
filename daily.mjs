@@ -39,20 +39,35 @@ export const DEFAULTS = {
     retries: 2,
     lastGoodDir: 'out/last-good',
   },
-  output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30 },
+  output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30, configName: 'Mr.Bone' },
   // 默认黑名单：已知被安全软件标记的恶意/滥用域名（2026-12-02 用户安全软件拦截
   // fs-im-kefu.7moor-fs1.com——木马 spider 挂在七陌客服文件 CDN 上，jar 检测触发）
   filter: { blockedHosts: ['7moor.com', '7moor-fs1.com'], suspiciousWarnOnly: true },
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
   play: {
     enabled: true,
-    deepProbeN: 40,      // 只对前 N 个存活 CMS 站做深度探测，控制请求量
+    deepProbeN: 88,      // 深探候选池上限（topN × 1.33）；入榜必须真测过播放
     hotListSize: 10,     // 豆瓣连载热片数
     minMbps: 0.8,        // 播放吞吐硬淘汰线
+    concurrency: 4,      // 站间并发（单站内部仍串行）
+    requirePlayable: true, // 没有播放证据不进主榜；不足 topN 就少发
     searchTimeoutMs: 10000,
     playbackTimeoutMs: 8000,
+    ffprobe: { enabled: true, path: 'ffprobe', timeoutMs: 5000, maxBytes: 262144 },
+  },
+  // 豆瓣综合首页（第三方 csp_Douban jar，md5 已钉死）；不计入 topN
+  featured: {
+    enabled: true,
+    key: 'mrbone-douban',
+    name: 'Mr.Bone·豆瓣',
+    type: 3,
+    api: 'csp_Douban',
+    jar: 'http://w.junce.dpdns.org/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb',
+    searchable: 0,
+    quickSearch: 0,
   },
   publish: {
+    publicBaseUrl: '',   // 例 https://fm.785211.xyz；非空才生成多仓 mrbone.json
     local: { enabled: true, dir: '/www/wwwroot/tvbox' },
     sftp: {
       enabled: false,
@@ -1538,6 +1553,91 @@ export async function fetchDetail(api, opts = {}) {
   }
 }
 
+/** 判断播放地址是不是「完整」的 m3u8（很多 CMS 列表只给截断的 index.m3u） */
+const COMPLETE_M3U8 = /\.m3u8(\?|#|$)/i;
+
+/**
+ * 从一个 vod_play_url 里按线路顺序拆出所有地址。
+ * 苹果CMS 用 `$$$` 分线路、`#` 分剧集、`$` 分隔集名与地址；
+ * 首条线路常常是播放页（无扩展名），真正的 .m3u8 在后一条线路。
+ */
+function extractPlayUrls(raw) {
+  const out = [];
+  for (const line of String(raw || '').split(/\$\$\$/)) {
+    for (const part of line.split(/[#$]+/)) {
+      const t = part.trim();
+      const m = t.match(/https?:\/\/[^\s#$]+/i);
+      if (m && !out.includes(m[0])) out.push(m[0]);
+    }
+  }
+  return out;
+}
+
+/**
+ * 取「可播的 m3u8」。CMS 的列表接口经常不给播放地址、只给被截断的
+ * `index.m3u`（少了 8），或者把真地址放在 `$$$` 后面的线路里；
+ * 所以：端点回退（videolist → detail → 根）+ 全线路挑完整 m3u8 + ids 详情兜底。
+ *
+ * @param {string} api CMS api 根地址
+ * @param {{fetchImpl?: Function, timeoutMs?: number, probes?: number}} [opts]
+ * @returns {Promise<{ok: boolean, m3u8: string, vodName: string, vodId: string,
+ *                    via: 'list'|'ids'|'', error: string}>}
+ */
+export async function fetchPlayUrl(api, opts = {}) {
+  const { fetchImpl = fetch, timeoutMs = 12000, probes = 2 } = opts;
+  const base = String(api || '').trim();
+  const fail = (error) => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error });
+  if (!/^https?:\/\//i.test(base)) return fail('api 不是 http 地址');
+
+  const withQuery = (qs) => base + (base.includes('?') ? '&' : '?') + qs;
+  const fetchList = async (url) => {
+    try {
+      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
+      if (!res || !res.ok) return null;
+      const body = await withTimeout(res.text(), timeoutMs);
+      const j = JSON.parse(body);
+      return Array.isArray(j && j.list) ? j.list : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const probesN = Math.max(1, probes);
+  const triedIds = new Set(); // 多个端点返回同一批 id 时，ids 详情只取一次
+
+  // 不同苹果CMS认的参数不一样：videolist 最常带播放地址，detail 兜底，最后试根地址。
+  // 实测 hhzyapi：ac=detail&pg=1 超时，ac=videolist 直接给播放地址。
+  const tryEntries = async (items) => {
+    for (const it of items.slice(0, probesN)) {
+      const vodName = String((it && it.vod_name) || '');
+      const vodId = it && it.vod_id != null ? String(it.vod_id) : '';
+      const directUrls = extractPlayUrls(it && it.vod_play_url);
+      const direct = directUrls.find((u) => COMPLETE_M3U8.test(u));
+      if (direct) {
+        return { ok: true, m3u8: direct, vodName, vodId, via: 'list', error: '' };
+      }
+      if (!vodId || triedIds.has(vodId)) continue;
+      triedIds.add(vodId);
+      const one = await fetchList(withQuery('ac=detail&ids=' + encodeURIComponent(vodId)));
+      const hit = one && one[0];
+      const fullUrls = hit ? extractPlayUrls(hit.vod_play_url) : [];
+      const full = fullUrls.find((u) => /^https?:\/\//i.test(u) && COMPLETE_M3U8.test(u));
+      if (full) {
+        return { ok: true, m3u8: full, vodName, vodId, via: 'ids', error: '' };
+      }
+    }
+    return null;
+  };
+
+  for (const qs of ['ac=videolist&pg=1', 'ac=detail&pg=1', '']) {
+    const items = await fetchList(qs ? withQuery(qs) : base);
+    if (!items || !items.length) continue;
+    const hit = await tryEntries(items);
+    if (hit) return hit;
+  }
+  return fail('未取到 m3u8');
+}
+
 /**
  * 解析 m3u8 索引：返回绝对分片地址；含 EXT-X-STREAM-INF 的是 master 列表，
  * 首个子列表当作播放目标，交给调用方再跟一层。
@@ -1547,10 +1647,18 @@ export function parseM3u8(text, baseUrl) {
   const segments = [];
   let isMaster = false;
   let expectUri = false;
+  let resolution = null;
   for (const line of lines) {
     if (!line) continue;
     if (line.startsWith('#')) {
-      if (/^#EXT-X-STREAM-INF/i.test(line)) isMaster = true;
+      if (/^#EXT-X-STREAM-INF/i.test(line)) {
+        isMaster = true;
+        // 只认第一个 STREAM-INF 的分辨率，与「首个子列表即播放目标」保持一致
+        if (!resolution) {
+          const m = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+          if (m) resolution = { width: Number(m[1]), height: Number(m[2]) };
+        }
+      }
       continue;
     }
     if (expectUri) {
@@ -1563,7 +1671,7 @@ export function parseM3u8(text, baseUrl) {
   }
   // 普通媒体列表：expectUri 始终 false，上面已全部收进 segments；
   // 这里去掉 master 场景里因 STREAM-INF 标记产生的多余项（只保留第一个）。
-  return { segments: isMaster ? segments.slice(0, 1) : segments, isMaster };
+  return { segments: isMaster ? segments.slice(0, 1) : segments, isMaster, resolution };
 }
 
 /** 吞吐分档。0.8Mbps 是硬淘汰线，低于它连标清都喂不饱。 */
@@ -1578,6 +1686,65 @@ export function classifyThroughput(mbps) {
 function isCertError(e) {
   const code = String((e && e.cause && e.cause.code) || (e && e.message) || '');
   return /CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(code);
+}
+
+/** 跑 ffprobe 取首个视频流宽高，返回原始 stdout（"1920,1080"） */
+function defaultFfprobe(file, { path = 'ffprobe', timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let p;
+    try {
+      p = spawn(path, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file]);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { p.kill('SIGKILL'); } catch { /* 已退出 */ }
+      reject(new Error('ffprobe 超时'));
+    }, timeoutMs);
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out);
+      else reject(new Error(String(err).trim() || `ffprobe 退出码 ${code}`));
+    });
+  });
+}
+
+/** 解析 ffprobe csv 输出 "宽,高" */
+function parseFfprobeSize(stdout) {
+  const m = String(stdout || '').match(/(\d+)\s*,\s*(\d+)/);
+  if (!m) return null;
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/**
+ * 用首片字节跑 ffprobe 兜底拿分辨率。临时文件用完即删。
+ * ENOENT 返回 missing:true，由调用方标记降级，不抛错。
+ */
+async function probeHeightByFfprobe(bytes, cfg, impl) {
+  const timeoutMs = Number(cfg.timeoutMs || 5000);
+  const file = join(tmpdir(), `tvbox-head-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`);
+  try {
+    writeFileSync(file, bytes);
+    const out = await withTimeout(
+      Promise.resolve(impl(file, { path: cfg.path || 'ffprobe', timeoutMs })),
+      timeoutMs + 1500
+    );
+    const size = parseFfprobeSize(out);
+    return size ? { ...size, missing: false } : { missing: false };
+  } catch (e) {
+    const code = String((e && e.code) || '');
+    return { missing: code === 'ENOENT', error: String((e && e.message) || e) };
+  } finally {
+    try { unlinkSync(file); } catch { /* 临时文件可能已被清 */ }
+  }
 }
 
 /**
@@ -1595,11 +1762,14 @@ export async function probePlayback(m3u8Url, opts = {}) {
     maxBytesPerSegment = 512000,
     minMbps = 0.8,
     concurrency = 3,
+    ffprobe = null,
+    ffprobeImpl = defaultFfprobe,
   } = opts;
   const headers = { 'User-Agent': UA_OKHTTP, ...(referer ? { Referer: referer } : {}) };
   const result = {
     ok: false, mbps: 0, indexTtfbMs: 0, firstSegTtfbMs: 0,
     segOk: 0, segTotal: 0, certExpired: false, level: 'fail', error: '',
+    resolution: null, height: undefined, resolutionSource: '',
   };
 
   let text = null;
@@ -1639,6 +1809,13 @@ export async function probePlayback(m3u8Url, opts = {}) {
   }
 
   let parsed = parseM3u8(text, usedBase);
+  // master 的分辨率先记下来：跟子列表后会被覆盖成媒体列表（无 RESOLUTION）
+  const masterRes = parsed.resolution;
+  if (masterRes) {
+    result.resolution = masterRes;
+    result.height = masterRes.height;
+    result.resolutionSource = 'hls';
+  }
   if (parsed.isMaster && parsed.segments.length) {
     // 跟一层子列表
     try {
@@ -1674,9 +1851,12 @@ export async function probePlayback(m3u8Url, opts = {}) {
 
   const measures = [];
   let firstTtfb = 0;
+  // 首片前若干字节：master 没写 RESOLUTION 时交给 ffprobe 读宽高
+  let headBytes = null;
   const measureOne = async (url, idx) => {
     const t0 = Date.now();
     let bytes = 0;
+    const keep = idx === 0 ? [] : null;
     try {
       const res = await withTimeout(
         fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) }),
@@ -1689,14 +1869,17 @@ export async function probePlayback(m3u8Url, opts = {}) {
       if (!reader) {
         const buf = await withTimeout(res.arrayBuffer(), timeoutMs);
         bytes = buf.byteLength || 0;
+        if (keep) keep.push(Buffer.from(buf));
       } else {
         while (bytes < maxBytesPerSegment) {
           const { done, value } = await withTimeout(reader.read(), timeoutMs);
           if (done) break;
           bytes += value.byteLength || value.length || 0;
+          if (keep) keep.push(Buffer.from(value));
         }
         if (typeof reader.cancel === 'function') await reader.cancel().catch(() => {});
       }
+      if (keep && keep.length) headBytes = Buffer.concat(keep);
       const cost = Date.now() - t0;
       if (cost > 0 && bytes > 0) measures.push({ bytes, cost });
     } catch {
@@ -1717,9 +1900,28 @@ export async function probePlayback(m3u8Url, opts = {}) {
   });
   await Promise.all(workers);
 
+  // master 没给 RESOLUTION 时，用首片字节跑 ffprobe 兜底；失败只降级不报错
+  const finishClarity = async () => {
+    if (result.resolution) return;
+    if (!ffprobe || ffprobe.enabled === false) return;
+    if (!headBytes || !headBytes.length) return;
+    const capped = headBytes.subarray(0, Number(ffprobe.maxBytes || 262144));
+    const got = await probeHeightByFfprobe(capped, ffprobe, ffprobeImpl);
+    if (got.missing) {
+      result.ffprobeMissing = true;
+      return;
+    }
+    if (got.height) {
+      result.height = got.height;
+      result.resolution = { width: got.width, height: got.height };
+      result.resolutionSource = 'ffprobe';
+    }
+  };
+
   result.firstSegTtfbMs = firstTtfb;
   result.segOk = measures.length;
   if (!measures.length) {
+    await finishClarity();
     result.error = '所有分片均下载失败';
     return result;
   }
@@ -1733,6 +1935,7 @@ export async function probePlayback(m3u8Url, opts = {}) {
   } else if (!result.ok) {
     result.error = `分片 ${result.segOk}/${result.segTotal} 成功`;
   }
+  await finishClarity();
   return result;
 }
 
@@ -1907,6 +2110,19 @@ function throughputScore(mbps) {
 }
 
 /**
+ * 清晰度系数：1080p 不打折，越低越扣；未知（没测到）按中性 1.00，不惩罚。
+ * 只做乘数，不改 35/20/15/10/10/6/4 的权重结构。
+ */
+export function clarityFactor(height) {
+  const h = Number(height);
+  if (!Number.isFinite(h) || h <= 0) return 1;
+  if (h >= 1080) return 1;
+  if (h >= 720) return 0.97;
+  if (h >= 480) return 0.88;
+  return 0.78;
+}
+
+/**
  * 七维综合评分（满分 100）。播放35 / 领先20 / 热片15 / 时效10 /
  * 首片10 / 接口6 / 完整4。缺失的深度指标不倒扣，只让该项为 0。
  */
@@ -1924,7 +2140,7 @@ export function computeFinalScore(x) {
     firstSeg * 10 +
     ttfb * 6 +
     seg * 4;
-  return Number((parts * throttle).toFixed(2));
+  return Number((parts * throttle * clarityFactor(x && x.height)).toFixed(2));
 }
 
 /**
@@ -1932,9 +2148,11 @@ export function computeFinalScore(x) {
  * 深度指标缺失（未做深度探测）的站不淘汰，按原样保留。
  */
 export function applyHardElimination(entries, opts = {}) {
-  const { minMbps = 0.8, requireHot = false } = opts;
+  const { minMbps = 0.8, requireHot = false, requirePlayable = false } = opts;
   return (entries || []).filter((x) => {
     if (!x) return false;
+    // 没有真实字节速率 = 没验证过能播；宁缺毋滥，不拿它凑数
+    if (requirePlayable && !(Number(x.mbps) > 0)) return false;
     if (Number.isFinite(Number(x.mbps)) && Number(x.mbps) > 0 && Number(x.mbps) < minMbps) return false;
     if (Number(x.segTotal) > 0 && Number(x.segOk) === 0) return false;
     if (requireHot && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
@@ -1953,7 +2171,7 @@ export function applyHardElimination(entries, opts = {}) {
  * @returns {{main: object[], panB: object[]}}
  */
 export function rankAndSelect(entries, opts = {}) {
-  const { topN = 66, maxTtfbMs = 8000, useScore = false, blockedHosts = [] } = opts;
+  const { topN = 66, maxTtfbMs = 8000, useScore = false, blockedHosts = [], requirePlayable = false } = opts;
 
   const panB = [];
   const candidates = [];
@@ -1968,6 +2186,9 @@ export function rankAndSelect(entries, opts = {}) {
     (x.pan === 'B' ? panB : candidates).push(x);
   }
 
+  // 宁缺毋滥：没有播放证据的站不进主榜（不足 topN 就少发）
+  const pool = requirePlayable ? candidates.filter((x) => Number(x.mbps) > 0) : candidates;
+
   const pick = (list) => {
     const byDomain = new Map();
     for (const x of list) {
@@ -1980,6 +2201,10 @@ export function rankAndSelect(entries, opts = {}) {
     }
     const sorted = useScore
       ? [...byDomain.values()].sort((a, b) => {
+          // 已验证可播的永远排在未验证前面，避免「热片命中高但放不出来」抢榜首
+          const av = Number(a.mbps) > 0 ? 1 : 0;
+          const bv = Number(b.mbps) > 0 ? 1 : 0;
+          if (av !== bv) return bv - av;
           if (a.ok !== b.ok) return a.ok ? -1 : 1;
           if ((Number(b.score) || 0) !== (Number(a.score) || 0)) return (Number(b.score) || 0) - (Number(a.score) || 0);
           return compareEntry(a, b);
@@ -1988,7 +2213,7 @@ export function rankAndSelect(entries, opts = {}) {
     return sorted.map((x) => ({ ...x, name: decorateName(x) }));
   };
 
-  return { main: pick(candidates).slice(0, topN), panB: pick(panB), blocked };
+  return { main: pick(pool).slice(0, topN), panB: pick(panB), blocked };
 }
 
 /** 只把 FongMi 认识的字段写进产物，内部字段（domain、ttfbMs、来源等）一律不落盘 */
@@ -2004,6 +2229,44 @@ export function buildConfig(entries, spider = '') {
   });
 
   return { spider, sites, parses: [], lives: [], flags: [] };
+}
+
+/**
+ * 把 featured（豆瓣综合首页）追加到 sites 末尾：不计入 topN，只做附加项。
+ * 关闭、缺 api/jar、key 冲突都不追加，返回原因供日志使用。
+ * @returns {{sites: object[], added: boolean, reason?: string}}
+ */
+export function appendFeatured(sites, featured) {
+  const list = Array.isArray(sites) ? sites : [];
+  if (!featured || featured.enabled === false) return { sites: list, added: false, reason: 'disabled' };
+  const api = String(featured.api || '').trim();
+  const jar = String(featured.jar || '').trim();
+  if (!api || !jar) return { sites: list, added: false, reason: 'missing-api-or-jar' };
+  const key = String(featured.key || 'mrbone-douban');
+  if (list.some((s) => s && s.key === key)) return { sites: list, added: false, reason: 'duplicate-key' };
+
+  const item = {
+    key,
+    name: String(featured.name || 'Mr.Bone·豆瓣'),
+    type: Number(featured.type || 3),
+    api,
+    jar,
+  };
+  for (const f of ['ext', 'searchable', 'quickSearch', 'filterable', 'playerType']) {
+    if (featured[f] !== undefined) item[f] = featured[f];
+  }
+  return { sites: [...list, item], added: true };
+}
+
+/**
+ * FongMi 多仓包装：{urls:[{name,url}]}。FongMi 只认多仓里的 name，
+ * 单仓 config.json 顶层的 name 不生效。publicBaseUrl 为空时返回 null（不生成）。
+ * @returns {{urls: {name: string, url: string}[]} | null}
+ */
+export function buildMrbone(publicBaseUrl, name) {
+  const base = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return null;
+  return { urls: [{ name: String(name || 'Mr.Bone'), url: `${base}/config.json` }] };
 }
 
 /** 生成人读报告，失败与排除原因都要如实记录，不粉饰 */
@@ -2028,6 +2291,9 @@ export function renderReport(entries, stats = {}) {
     ['热片单', Array.isArray(stats.hotList) && stats.hotList.length ? stats.hotList.join('、') : undefined],
     ['深度探测站点', stats.deepProbed],
     ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
+    ['清晰度 ≥720p', stats.hdProbed],
+    ['播放验证通过', stats.verified],
+    ['未凑满 topN 缺口', stats.shortfall || undefined],
     ['硬淘汰', stats.eliminated],
   ];
   for (const [k, v] of rows) {
@@ -2061,16 +2327,25 @@ export function renderReport(entries, stats = {}) {
   lines.push('');
   lines.push('## 入榜站点');
   lines.push('');
-  lines.push('| # | 站点 | 类型 | 源站 | HTTP | TTFB(ms) | 吞吐(Mbps) | 播放 | 热片覆盖 | 领先度 | 时效 | 总分 |');
-  lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|');
+  lines.push('| # | 站点 | 类型 | 源站 | HTTP | TTFB(ms) | 吞吐(Mbps) | 清晰度 | 播放 | 热片覆盖 | 领先度 | 时效 | 总分 |');
+  lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 
   const num = (v, digits = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : '未评估');
   const levelText = { excellent: '优秀', good: '良好', pass: '及格', fail: '不可播' };
+  const clarityText = (h) => {
+    const n = Number(h);
+    if (!Number.isFinite(n) || n <= 0) return '未知';
+    if (n >= 1080) return '1080p';
+    if (n >= 720) return '720p';
+    if (n >= 480) return '480p';
+    return '<480p';
+  };
   entries.forEach((x, i) => {
     const coverage = Number.isFinite(Number(x.coverage)) ? `${num(x.coverage)} (${x.hotHits ?? '-'}部)` : '未评估';
     lines.push(
       `| ${i + 1} | ${x.name} | ${x.type} | ${x.domain || ''} | ${x.status || 0} | ${x.ttfbMs ?? '-'} | ` +
-      `${x.mbps !== undefined ? num(x.mbps) : '未评估'} | ${levelText[x.playLevel] || (x.playLevel || '未评估')} | ` +
+      `${x.mbps !== undefined ? num(x.mbps) : '未评估'} | ${clarityText(x.height)} | ` +
+      `${levelText[x.playLevel] || (x.playLevel || '未评估')} | ` +
       `${coverage} | ${num(x.leadScore)} | ${num(x.freshnessScore)} | ${x.score !== undefined ? num(x.score) : '未评估'} |`
     );
   });
@@ -2354,6 +2629,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     probeAll: doProbeAll = probeAll,
     fetchDoubanHot: doDouban = fetchDoubanHot,
     fetchDetail: doFetchDetail = fetchDetail,
+    fetchPlayUrl: doFetchPlayUrl = fetchPlayUrl,
     probePlayback: doPlayback = probePlayback,
     searchOne: doSearch = searchOne,
     scoreHotSearch: doScoreHot = scoreHotSearch,
@@ -2548,9 +2824,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     const playCfg = runtime.play || {};
     if (playCfg.enabled !== false) {
       step(7, '播放性与热片深度探测…');
-      const deepN = Number(playCfg.deepProbeN || 40);
+      const deepN = Number(playCfg.deepProbeN || 88);
       const hotN = Number(playCfg.hotListSize || 10);
       const minMbps = Number(playCfg.minMbps || 0.8);
+      const siteConcurrency = Math.max(1, Number(playCfg.concurrency || 4));
+      const requirePlayable = playCfg.requirePlayable !== false;
 
       // 豆瓣热片单只拉一次，作为所有站的统一搜索词
       const hotResult = await doDouban({ timeoutMs: playCfg.searchTimeoutMs || 12000 });
@@ -2559,7 +2837,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       stats.hotList = hotList.map((h) => h.title);
       logger.log(`      热片单 ${hotList.length} 部（${stats.hotSource}）`);
 
-      // 只对存活的 CMS 站做深度探测，按 TTFB 取前 deepN 控制请求量
+      // 深探候选池按 TTFB 取前 deepN，覆盖入榜范围；站间并发，单站内部仍串行
       const cmsEntries = entries
         .filter((x) => x.ok && x.pan !== 'B' && /^https?:\/\//i.test(x.api))
         .sort((a, b) => a.ttfbMs - b.ttfbMs)
@@ -2568,14 +2846,18 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       const searchRows = [];
       let played = 0;
       let playable = 0;
-      for (const e of cmsEntries) {
+      const probeOne = async (e) => {
         let m3u8 = '';
         try {
-          const detail = await doFetchDetail(e.api, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
-          const withUrl = (detail.list || []).find((x) => x.m3u8);
-          if (withUrl) m3u8 = withUrl.m3u8;
+          // 两段式：列表给截断的 index.m3u 时，再用 vod_id 取完整地址
+          const got = await doFetchPlayUrl(e.api, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
+          if (got.ok) {
+            m3u8 = got.m3u8;
+            e.playVod = got.vodName;
+            e.playVia = got.via;
+          }
         } catch {
-          /* detail 失败按无播放地址处理 */
+          /* 取不到播放地址按无处理 */
         }
         if (m3u8) {
           try {
@@ -2583,6 +2865,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
               referer: e.api,
               timeoutMs: playCfg.playbackTimeoutMs || 8000,
               minMbps,
+              ffprobe: playCfg.ffprobe,
             });
             e.mbps = pb.mbps;
             e.segOk = pb.segOk;
@@ -2590,6 +2873,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             e.firstSegTtfbMs = pb.firstSegTtfbMs;
             e.certExpired = pb.certExpired;
             e.playLevel = pb.level;
+            e.height = pb.height;
+            e.resolution = pb.resolution;
+            e.resolutionSource = pb.resolutionSource;
+            if (pb.ffprobeMissing) stats.ffprobeMissing = true;
             if (pb.mbps > 0) played++;
             if (pb.ok) playable++;
           } catch {
@@ -2606,7 +2893,19 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
           }
         }
         searchRows.push({ key: e.key, searches });
-      }
+      };
+
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(siteConcurrency, cmsEntries.length) }, () =>
+        (async () => {
+          let i = cursor++;
+          while (i < cmsEntries.length) {
+            await probeOne(cmsEntries[i]);
+            i = cursor++;
+          }
+        })()
+      );
+      await Promise.all(workers);
 
       const hotScores = doScoreHot(searchRows, { nowMs: Date.now(), total: Math.max(hotList.length, 1) });
       for (const e of cmsEntries) {
@@ -2621,15 +2920,29 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       stats.deepProbed = cmsEntries.length;
       stats.playMeasured = played;
       stats.playable = playable;
-      logger.log(`      深度探测 ${cmsEntries.length}，播放可测 ${played}，达标 ${playable}`);
+      stats.hdProbed = cmsEntries.filter((e) => Number(e.height) >= 720).length;
+      logger.log(
+        `      深度探测 ${cmsEntries.length}，播放可测 ${played}，达标 ${playable}，≥720p ${stats.hdProbed}`
+      );
 
-      // 硬淘汰 + 综合评分
-      const eliminated = doEliminate(entries, { minMbps, requireHot: hotList.length > 0 && stats.hotSource === 'douban' });
+      // 硬淘汰 + 综合评分：没有播放证据的不进榜（宁缺毋滥）
+      // 热片样本太少时（豆瓣只返回几部）不拿它当淘汰依据，否则误杀大量能播的站
+      const hotEnough = hotList.length >= 5 && stats.hotSource === 'douban';
+      const eliminated = doEliminate(entries, {
+        minMbps,
+        requireHot: hotEnough,
+        requirePlayable,
+      });
       stats.eliminated = entries.length - eliminated.length;
-      for (const e of eliminated) e.score = doFinalScore(e);
+      for (const e of eliminated) {
+        e.score = doFinalScore(e);
+        e.verified = Number(e.mbps) > 0;
+      }
+      stats.verified = eliminated.filter((e) => e.verified).length;
       // 用新数组替换，不能原地清空——注入的淘汰函数可能返回同一引用
       entries.splice(0, entries.length, ...eliminated);
       stats.useScore = true;
+      stats.requirePlayable = requirePlayable;
     }
 
     step(8, '排序归并…');
@@ -2638,15 +2951,32 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       maxTtfbMs: runtime.output.maxTtfbMs,
       useScore: stats.useScore === true,
       blockedHosts,
+      requirePlayable: stats.requirePlayable === true,
     });
     if (rankBlocked && rankBlocked.length) stats.rankBlocked = rankBlocked.length;
     stats.selected = main.length;
     stats.panB = panB.length;
+    if (stats.requirePlayable && main.length < Number(runtime.output.topN)) {
+      stats.shortfall = Number(runtime.output.topN) - main.length;
+      logger.warn(`      验证通过只有 ${main.length} 个，未凑满 ${runtime.output.topN}（不补位）`);
+    }
     logger.log(`      主榜 ${main.length}，网盘/磁力单列 ${panB.length}`);
 
     step(9, '组装、写入与发布…');
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
+    const feat = appendFeatured(config.sites, runtime.featured);
+    if (feat.added) {
+      config.sites = feat.sites;
+      stats.featured = config.sites[config.sites.length - 1].name;
+      logger.log(`      追加豆瓣首页站：${stats.featured}`);
+    } else if (feat.reason && feat.reason !== 'disabled') {
+      logger.warn(`      豆瓣站未追加：${feat.reason}`);
+    }
+    const mrbone = buildMrbone(
+      runtime.publish && runtime.publish.publicBaseUrl,
+      (runtime.output && runtime.output.configName) || 'Mr.Bone'
+    );
     stats.blockedHosts = blockedHosts;
     stats.blockedCount = (stats.blocked || 0) + (stats.rankBlocked || 0);
     // 可疑项从全部 entries 收集，避免被淘汰的站消失在报告里
@@ -2672,6 +3002,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     stats.lunaSites = Object.keys(lunaExport.api_site).length;
     writeFileSync(join(runDir, 'luna.json'), JSON.stringify(lunaExport, null, 2));
 
+    const mrboneJson = mrbone ? JSON.stringify(mrbone, null, 2) : '';
+    if (mrboneJson) writeFileSync(join(runDir, 'mrbone.json'), mrboneJson);
+
     try {
       const latest = join(outDir, 'latest');
       if (existsSync(latest)) unlinkSync(latest);
@@ -2684,6 +3017,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       'config.json': JSON.stringify(config, null, 2),
       'luna.json': JSON.stringify(lunaExport, null, 2),
       'report.md': report,
+      ...(mrboneJson ? { 'mrbone.json': mrboneJson } : {}),
     });
     if (pub.local && pub.local.ok === false) {
       logger.error(`      本机发布失败：${pub.local.error}`);

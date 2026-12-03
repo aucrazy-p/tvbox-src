@@ -21,7 +21,8 @@ function makeDeps(over = {}) {
     // e2e 聚焦主流程装配，深度探测由 pipeline.test.mjs 单独覆盖
     fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
     fetchDetail: async () => ({ ok: false, list: [] }),
-    probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail', error: '' }),
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'A', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', error: '' }),
     searchOne: async () => ({ hit: false, time: '', ep: null, ongoing: true, error: '' }),
     scoreHotSearch: () => new Map(),
     applyHardElimination: (xs) => xs,
@@ -88,8 +89,11 @@ test('正常流程 exit 0，产物写入 out/<时间戳>/', async () => {
   assert.ok(existsSync(cfgPath), 'config.json 应存在');
   const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
   assert.ok(Array.isArray(cfg.sites));
-  assert.equal(cfg.sites.length, 1);
+  // 66 主榜之后追加一条豆瓣首页站，不计入 topN
+  assert.equal(cfg.sites.length, 2);
   assert.equal(cfg.sites[0].key, 'A');
+  assert.equal(cfg.sites[1].key, 'mrbone-douban');
+  assert.equal(cfg.sites[1].api, 'csp_Douban');
 
   assert.ok(existsSync(join(r.runDir, 'report.md')));
   assert.ok(existsSync(join(r.runDir, 'sources.txt')));
