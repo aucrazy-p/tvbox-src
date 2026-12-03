@@ -88,11 +88,11 @@ test('正常流程 exit 0，产物写入 out/<时间戳>/', async () => {
   assert.ok(existsSync(cfgPath), 'config.json 应存在');
   const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
   assert.ok(Array.isArray(cfg.sites));
-  // 66 主榜之后追加一条豆瓣首页站，不计入 topN
+  // 豆瓣首页站置顶（sites[0]），不计入 topN
   assert.equal(cfg.sites.length, 2);
-  assert.equal(cfg.sites[0].key, 'A');
-  assert.equal(cfg.sites[1].key, 'mrbone-douban');
-  assert.equal(cfg.sites[1].api, 'csp_Douban');
+  assert.equal(cfg.sites[0].key, 'mrbone-douban');
+  assert.equal(cfg.sites[0].api, 'csp_Douban');
+  assert.equal(cfg.sites[1].key, 'A');
 
   assert.ok(existsSync(join(r.runDir, 'report.md')));
   assert.ok(existsSync(join(r.runDir, 'sources.txt')));

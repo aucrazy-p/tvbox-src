@@ -13,15 +13,16 @@ const featured = {
   quickSearch: 0,
 };
 
-test('appendFeatured 把豆瓣站追加到末尾且不改动原有站点', () => {
+test('appendFeatured 把豆瓣站放到 sites[0]（FongMi 默认首页）且不改动原有站点', () => {
   const sites = [{ key: 'a', name: 'A', type: 1, api: 'https://a.com/api' }];
   const r = appendFeatured(sites, featured);
   assert.equal(r.added, true);
   assert.equal(r.sites.length, 2);
-  assert.deepEqual(r.sites[0], sites[0]);
-  assert.equal(r.sites[1].key, 'mrbone-douban');
-  assert.equal(r.sites[1].api, 'csp_Douban');
-  assert.equal(r.sites[1].jar, featured.jar);
+  assert.equal(r.sites[0].key, 'mrbone-douban');
+  assert.equal(r.sites[0].api, 'csp_Douban');
+  assert.equal(r.sites[0].jar, featured.jar);
+  assert.deepEqual(r.sites[1], sites[0], '原站点整体后移，内容不变');
+  assert.equal(sites.length, 1, '不原地修改入参数组');
 });
 
 test('appendFeatured enabled=false 时不追加', () => {

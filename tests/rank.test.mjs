@@ -186,3 +186,16 @@ test('renderReport 含可疑主机小节，只提示不删除', () => {
   assert.match(md, /只标不删|不删除|仅提示/);
   assert.match(md, /eval\(atob/);
 });
+
+test('renderReport 汇总含深探候选/取到流，并单列取流失败原因', () => {
+  const md = renderReport([], {
+    total: 696, alive: 366, selected: 2,
+    deepPool: 300, deepProbed: 300, deepSkipped: 0,
+    playFetched: 40, playMeasured: 30, playable: 25,
+    deepFail: [['未取到 m3u8', 180], ['接口不可达', 60], ['播不出来', 20]],
+  });
+  assert.match(md, /深度探测站点：300（候选 300，未探 0）/);
+  assert.match(md, /取到播放地址：40/);
+  assert.match(md, /## 取流失败原因/);
+  assert.match(md, /未取到 m3u8：180 个/);
+});

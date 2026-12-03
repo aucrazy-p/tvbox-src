@@ -134,3 +134,56 @@ test('ffprobe 一次 ENOENT 后，本轮后续站不再尝试 ffprobe', async ()
   assert.deepEqual(seen, [true, false], '第一站尝试 ffprobe，ENOENT 后第二站应关闭');
   assert.equal(r.stats.ffprobeMissing, true);
 });
+
+test('深探池只含 CMS 直连站，脚本站不占名额也不去取流', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchConfig: async () => ({
+      config: {
+        sites: [
+          { key: 'S', name: '脚本站', type: 3, api: 'https://s.com/config.js' },
+          { key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' },
+        ],
+      },
+      via: 'raw',
+    }),
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-03 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.deepPool, 1, '脚本站不该进深探池');
+  assert.equal(r.stats.deepProbed, 1);
+});
+
+test('达标数够 topN 就提前收工，不再空探剩余候选', async () => {
+  const sites = Array.from({ length: 5 }, (_, i) => ({
+    key: 'S' + i, name: '站' + i, type: 0, api: 'https://s' + i + '.com/api',
+  }));
+  const rt = structuredClone(DEFAULTS);
+  rt.output.topN = 2;
+  rt.play.concurrency = 1;
+  const r = await runPipeline(rt, baseDeps({
+    fetchConfig: async () => ({ config: { sites }, via: 'raw' }),
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-03 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.deepPool, 5);
+  assert.equal(r.stats.deepStopped, 'enough');
+  assert.equal(r.stats.deepProbed, 2);
+});
+
+test('取流失败会记原因，报告里能看出为什么没上', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error: '未取到 m3u8' }),
+    probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail' }),
+    searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(r.stats.deepFail[0], ['未取到 m3u8', 1]);
+  assert.equal(r.stats.playFetched, 0);
+});

@@ -1,9 +1,18 @@
 {
   "source": {
     "extraUrls": [
-      { "name": "肥猫", "url": "https://6296.kstore.vip/facat.json" },
-      { "name": "老刘备", "url": "https://raw.liucn.cc/box/m.json" },
-      { "name": "饭太硬", "url": "http://www.xn--sss604efuw.net/tv" }
+      {
+        "name": "肥猫",
+        "url": "https://6296.kstore.vip/facat.json"
+      },
+      {
+        "name": "老刘备",
+        "url": "https://raw.liucn.cc/box/m.json"
+      },
+      {
+        "name": "饭太硬",
+        "url": "http://www.xn--sss604efuw.net/tv"
+      }
     ],
     "luna": {
       "enabled": true,
@@ -25,7 +34,10 @@
     "configName": "Mr.Bone"
   },
   "filter": {
-    "blockedHosts": ["7moor.com", "7moor-fs1.com"],
+    "blockedHosts": [
+      "7moor.com",
+      "7moor-fs1.com"
+    ],
     "suspiciousWarnOnly": true
   },
   "probe": {
@@ -35,15 +47,21 @@
   },
   "play": {
     "enabled": true,
-    "deepProbeN": 88,
+    "deepProbeN": 0,
+    "deepBudgetMs": 900000,
     "hotListSize": 10,
     "minMbps": 0.8,
-    "concurrency": 4,
+    "concurrency": 6,
     "requirePlayable": true,
     "searchTimeoutMs": 10000,
     "totalMs": 0,
     "playbackTimeoutMs": 8000,
-    "ffprobe": { "enabled": true, "path": "ffprobe", "timeoutMs": 5000, "maxBytes": 262144 }
+    "ffprobe": {
+      "enabled": true,
+      "path": "ffprobe",
+      "timeoutMs": 5000,
+      "maxBytes": 262144
+    }
   },
   "featured": {
     "enabled": true,

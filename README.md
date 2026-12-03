@@ -93,9 +93,9 @@ node daily.mjs --help                  # 帮助
 | `source` | `extraUrls` / `retries` / `lastGoodDir` | 额外配置源、瞬态错重试次数、上次成功缓存目录 |
 | `output` | `topN` / `maxTtfbMs` / `keepRuns` / `configName` | 主榜条数（66）、接口超时、历史目录保留数、多仓显示名 |
 | `probe` | `concurrency` / `timeoutMs` | 探测并发与超时 |
-| `play` | `minMbps` / `deepProbeN` / `concurrency` / `requirePlayable` / `totalMs` | 吞吐硬淘汰线（0.8）、深探候选池（88）、站间并发（4）、无播放证据不进榜、单站取流总预算（0=按端点数自动推导） |
+| `play` | `minMbps` / `deepProbeN` / `deepBudgetMs` / `concurrency` / `requirePlayable` / `totalMs` | 吞吐硬淘汰线（0.8）、深探上限（0=探够 topN 即停）、深探时间预算（15 分钟）、站间并发（6）、无播放证据不进榜、单站取流总预算（0=按端点数自动推导） |
 | `play.ffprobe` | `enabled` / `path` / `timeoutMs` / `maxBytes` | 清晰度 B 兜底；没装 ffprobe 自动降级为只读 RESOLUTION |
-| `featured` | `enabled` / `api` / `jar` | 豆瓣综合首页（`csp_Douban` 第三方 jar，md5 已钉死）；不计入 topN，可一键关 |
+| `featured` | `enabled` / `api` / `jar` | 豆瓣综合首页（`csp_Douban` 第三方 jar，md5 已钉死）；插在 `sites[0]` 当默认首页，不计入 topN，可一键关 |
 | `filter` | `blockedHosts` / `suspiciousWarnOnly` | 主机黑名单、可疑扫描只标不删 |
 | `publish` | `publicBaseUrl` / `local` / `sftp` / `ftp` | 多仓地址前缀、本机 web 目录、SFTP、FTP |
 

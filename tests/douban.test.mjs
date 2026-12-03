@@ -23,9 +23,31 @@ test('fetchDoubanHot 合并热门与国产剧两榜，带 Referer 与极简 UA',
   };
   const r = await fetchDoubanHot({ fetchImpl: fake });
   assert.equal(r.ok, true);
-  assert.equal(hits.length, 2);
+  // 两个榜 × 3 页：单页只有 20 条、在更的更少，分页才凑得够热片
+  assert.equal(hits.length, 6);
   assert.ok(hits.every((h) => h.ua === 'Mozilla/5.0' && h.ref === 'https://movie.douban.com/'));
+  assert.deepEqual(
+    hits.map((h) => new URL(h.u).searchParams.get('page_start')),
+    ['0', '20', '40', '0', '20', '40']
+  );
   assert.equal(r.subjects.length, 3, '去重后应剩 3 部');
+});
+
+test('fetchDoubanHot 某页取不到就停在该榜，不空跑后续页', async () => {
+  let calls = 0;
+  const fake = async (u) => {
+    calls++;
+    const tag = new URL(u).searchParams.get('tag');
+    if (tag === '热门') {
+      if (new URL(u).searchParams.get('page_start') !== '0') return { ok: false, status: 500, text: async () => '' };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ subjects: [{ title: 'A', episodes_info: '更新至3集' }] }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ subjects: [{ title: 'B', episodes_info: '更新至5集' }] }) };
+  };
+  const r = await fetchDoubanHot({ fetchImpl: fake });
+  assert.equal(r.ok, true);
+  assert.equal(calls, 2 + 3, '热门第 2 页失败后应只剩国产剧 3 页');
+  assert.equal(r.subjects.length, 2);
 });
 
 test('fetchDoubanHot 单个榜单失败时仍返回另一个榜单', async () => {

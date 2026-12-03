@@ -8,6 +8,6 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=/opt/tvbox
 ExecStart=/usr/bin/node /opt/tvbox/daily.mjs
-TimeoutStartSec=1800
+TimeoutStartSec=2700
 StandardOutput=journal
 StandardError=journal

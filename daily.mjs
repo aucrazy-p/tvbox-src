@@ -46,10 +46,11 @@ export const DEFAULTS = {
   probe: { concurrency: 16, timeoutMs: 8000, budgetMs: 360000 },
   play: {
     enabled: true,
-    deepProbeN: 88,      // 深探候选池上限（topN × 1.33）；入榜必须真测过播放
+    deepProbeN: 0,       // 深探上限；0=不限（按 TTFB 顺序探到够 topN 个达标站为止）
+    deepBudgetMs: 900000, // 深探时间预算（15 分钟），超了就带着已有结果收工
     hotListSize: 10,     // 豆瓣连载热片数
     minMbps: 0.8,        // 播放吞吐硬淘汰线
-    concurrency: 4,      // 站间并发（单站内部仍串行）
+    concurrency: 6,      // 站间并发（单站内部仍串行）
     requirePlayable: true, // 没有播放证据不进主榜；不足 topN 就少发
     searchTimeoutMs: 10000,
     totalMs: 0,          // 单站取流总预算；0=自动（3×searchTimeoutMs+2s）
@@ -1253,10 +1254,24 @@ export function isOngoing(info) {
   return /^更新至第?\s*\d+\s*集$/i.test(String(info == null ? '' : info).trim());
 }
 
-const DOUBAN_HOT_URL =
-  'https://movie.douban.com/j/search_subjects?type=tv&tag=%E7%83%AD%E9%97%A8&sort=recommend&page_limit=20&page_start=0';
-const DOUBAN_NEW_URL =
-  'https://movie.douban.com/j/search_subjects?type=tv&tag=%E5%9B%BD%E4%BA%A7%E5%89%A7&sort=time&page_limit=20&page_start=0';
+const DOUBAN_FEEDS = [
+  { tag: '热门', sort: 'recommend' },
+  { tag: '国产剧', sort: 'time' },
+];
+// 单次只返 20 条，连载中的更少（实测 20 条里只有 4 部在更），拉多页才够 10 部热片
+const DOUBAN_PAGE_SIZE = 20;
+const DOUBAN_PAGES = 3;
+
+function doubanListUrl({ tag, sort }, page) {
+  const qs = new URLSearchParams({
+    type: 'tv',
+    tag,
+    sort,
+    page_limit: String(DOUBAN_PAGE_SIZE),
+    page_start: String(page * DOUBAN_PAGE_SIZE),
+  });
+  return `https://movie.douban.com/j/search_subjects?${qs.toString()}`;
+}
 
 /**
  * 拉豆瓣「热门」+「国产剧按时间」两榜，合并去重。
@@ -1269,23 +1284,26 @@ export async function fetchDoubanHot(opts = {}) {
   const seen = new Set();
   let anyOk = false;
 
-  for (const url of [DOUBAN_HOT_URL, DOUBAN_NEW_URL]) {
-    try {
-      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs, headersOverride: headers });
-      if (!res || !res.ok) continue;
-      const body = await withTimeout(res.text(), timeoutMs);
-      const j = JSON.parse(body);
-      const list = Array.isArray(j && j.subjects) ? j.subjects : [];
-      if (!list.length) continue;
-      anyOk = true;
-      for (const s of list) {
-        const title = String((s && s.title) || '').trim();
-        if (!title || seen.has(title)) continue;
-        seen.add(title);
-        subjects.push({ title, info: String((s && s.episodes_info) || '') });
+  for (const feed of DOUBAN_FEEDS) {
+    for (let page = 0; page < DOUBAN_PAGES; page++) {
+      const url = doubanListUrl(feed, page);
+      try {
+        const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs, headersOverride: headers });
+        if (!res || !res.ok) break; // 该榜后续页也拿不到，换下一个榜
+        const body = await withTimeout(res.text(), timeoutMs);
+        const j = JSON.parse(body);
+        const list = Array.isArray(j && j.subjects) ? j.subjects : [];
+        if (!list.length) break;
+        anyOk = true;
+        for (const s of list) {
+          const title = String((s && s.title) || '').trim();
+          if (!title || seen.has(title)) continue;
+          seen.add(title);
+          subjects.push({ title, info: String((s && s.episodes_info) || '') });
+        }
+      } catch {
+        /* 单页失败跳过 */
       }
-    } catch {
-      /* 单榜失败跳过 */
     }
   }
   return { ok: anyOk, subjects, source: 'douban' };
@@ -2191,6 +2209,22 @@ export function computeFinalScore(x) {
 }
 
 /**
+ * 挑出值得做「取流 + 播放测速」的候选，按 TTFB 升序。
+ *
+ * 关键：只留 `kind === 'cms'` 的站。type3 脚本站（api 是 .js/.json 配置）
+ * 响应只要 20~100ms，比任何 CMS 接口都快，按 TTFB 取前 N 会先被它们占满，
+ * 而它们永远产不出 m3u8 —— 2026-12-03 VPS 上「深探 40 只有 3 个可测」就是这个原因。
+ *
+ * @param {object[]} entries
+ * @returns {object[]}
+ */
+export function selectDeepPool(entries) {
+  return (entries || [])
+    .filter((x) => x && x.ok && x.pan !== 'B' && x.kind === 'cms' && /^https?:\/\//i.test(x.api || ''))
+    .sort((a, b) => (Number(a.ttfbMs) || 0) - (Number(b.ttfbMs) || 0));
+}
+
+/**
  * 三条硬淘汰：吞吐<0.8Mbps、分片全败、热片覆盖为 0。
  * 深度指标缺失（未做深度探测）的站不淘汰，按原样保留。
  */
@@ -2317,7 +2351,9 @@ export function appendFeatured(sites, featured, blockedHosts = []) {
   for (const f of ['ext', 'searchable', 'quickSearch', 'filterable', 'playerType']) {
     if (featured[f] !== undefined) item[f] = featured[f];
   }
-  return { sites: [...list, item], added: true };
+  // 放第一位：FongMi 的首页是 config.getHome()（本地已选）或 sites.get(0)，
+  // 只有排在最前面，新装/未选过首页的用户进来才直接落到豆瓣综合页
+  return { sites: [item, ...list], added: true };
 }
 
 /**
@@ -2350,7 +2386,10 @@ export function renderReport(entries, stats = {}) {
     ['csp 提取成功', stats.cspResolved],
     ['热片单来源', stats.hotSource === 'douban' ? '豆瓣' : stats.hotSource === 'fallback' ? '降级（采集站）' : undefined],
     ['热片单', Array.isArray(stats.hotList) && stats.hotList.length ? stats.hotList.join('、') : undefined],
-    ['深度探测站点', stats.deepProbed],
+    ['深度探测站点', stats.deepProbed !== undefined && stats.deepPool !== undefined
+      ? `${stats.deepProbed}（候选 ${stats.deepPool}，未探 ${stats.deepSkipped || 0}）`
+      : stats.deepProbed],
+    ['取到播放地址', stats.playFetched],
     ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
@@ -2362,6 +2401,14 @@ export function renderReport(entries, stats = {}) {
   }
 
   lines.push('');
+  if (Array.isArray(stats.deepFail) && stats.deepFail.length) {
+    lines.push('## 取流失败原因');
+    lines.push('');
+    for (const [k, v] of stats.deepFail.slice(0, 8)) lines.push(`- ${k}：${v} 个`);
+    lines.push('');
+    lines.push('取流失败=接口给不出可直接播放的 m3u8（播放页/网页地址/无占位），这类站在 FongMi 里同样放不了。');
+  }
+
   if (Array.isArray(stats.blockedHosts) && stats.blockedHosts.length) {
     lines.push('');
     lines.push('## 已屏蔽（filter.blockedHosts）');
@@ -2866,6 +2913,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         name: src ? src.name || src.key : p.key,
         domain: t ? t.domain : safeHost(p.url),
         type: src ? src.type : 3,
+        // 探测目标的种类：cms=真 CMS 接口，script=js/json 脚本站，csp=只探到根路径
+        // 深探取流只对 cms 有意义（脚本站永远产不出 m3u8）
+        kind: t ? t.kind : '',
         api: src ? src.api : p.url,
         ext: src ? src.ext : '',
         jar: src ? src.jar : '',
@@ -2884,11 +2934,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     const playCfg = runtime.play || {};
     if (playCfg.enabled !== false) {
       step(7, '播放性与热片深度探测…');
-      const deepN = Number(playCfg.deepProbeN || 88);
+      const topN = Number((runtime.output && runtime.output.topN) || 66);
       const hotN = Number(playCfg.hotListSize || 10);
       const minMbps = Number(playCfg.minMbps || 0.8);
-      const siteConcurrency = Math.max(1, Number(playCfg.concurrency || 4));
+      const siteConcurrency = Math.max(1, Number(playCfg.concurrency || 6));
       const requirePlayable = playCfg.requirePlayable !== false;
+      const deepBudgetMs = Math.max(60000, Number(playCfg.deepBudgetMs || 900000));
 
       // 豆瓣热片单只拉一次，作为所有站的统一搜索词
       const hotResult = await doDouban({ timeoutMs: playCfg.searchTimeoutMs || 12000 });
@@ -2897,16 +2948,26 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       stats.hotList = hotList.map((h) => h.title);
       logger.log(`      热片单 ${hotList.length} 部（${stats.hotSource}）`);
 
-      // 深探候选池按 TTFB 取前 deepN，覆盖入榜范围；站间并发，单站内部仍串行
-      const cmsEntries = entries
-        .filter((x) => x.ok && x.pan !== 'B' && /^https?:\/\//i.test(x.api))
-        .sort((a, b) => a.ttfbMs - b.ttfbMs)
-        .slice(0, deepN);
+      // 只探 CMS 直连站。脚本站（api 是 .js/.json 配置）响应 20~100ms，比任何 CMS
+      // 接口都快，按 TTFB 取前 N 会被它们占满，而它们永远产不出 m3u8。
+      const pool = selectDeepPool(entries);
+      const cfgN = Number(playCfg.deepProbeN || 0);
+      // deepProbeN 只有比榜单条数大时才是有意义的上限；比 topN 小只会让榜单填不满
+      const probeCap = cfgN > topN ? Math.min(cfgN, pool.length) : pool.length;
+      if (cfgN > 0 && cfgN <= topN) {
+        logger.warn(`      play.deepProbeN=${cfgN} 不大于 topN=${topN}，已忽略（按需探到够为止）`);
+      }
+      stats.deepPool = pool.length;
+      logger.log(`      深探候选 ${pool.length} 个 CMS 直连（脚本站/网页站不参与取流）`);
 
       const searchRows = [];
+      const probed = [];
       let played = 0;
       let playable = 0;
+      let fetchOk = 0;
       let ffprobeOff = false; // 一次 ENOENT 后，本轮不再逐站 spawn
+      const failReasons = new Map();
+      const addReason = (k) => failReasons.set(k, (failReasons.get(k) || 0) + 1);
       const probeSiteDeep = async (e) => {
         let m3u8 = '';
         try {
@@ -2919,10 +2980,15 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             m3u8 = got.m3u8;
             e.playVod = got.vodName;
             e.playVia = got.via;
+          } else {
+            e.deepError = got.error || '取不到 m3u8';
+            addReason(e.deepError);
           }
-        } catch {
-          /* 取不到播放地址按无处理 */
+        } catch (err) {
+          e.deepError = '取流异常';
+          addReason(e.deepError);
         }
+        if (m3u8) fetchOk++;
         if (m3u8) {
           try {
             const pb = await doPlayback(m3u8, {
@@ -2946,36 +3012,59 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             }
             if (pb.mbps > 0) played++;
             if (pb.ok) playable++;
+            if (!(pb.mbps > 0)) {
+              e.deepError = pb.error || '测不到吞吐';
+              addReason('播不出来');
+            }
           } catch {
-            /* 播放测速失败按 0 处理 */
+            e.deepError = e.deepError || '播放测速异常';
+            addReason('播放测速异常');
           }
         }
 
-        const searches = [];
-        for (const h of hotList) {
-          try {
-            searches.push(await doSearch(e.api, h.title, { timeoutMs: playCfg.searchTimeoutMs || 10000 }));
-          } catch {
-            searches.push({ title: h.title, hit: false, time: '', ep: null, ongoing: true, error: 'search failed' });
-          }
+        // 热片覆盖只对「真能取到流」的站有意义：未取到流的站进不了榜，
+        // 还给它打 10 次搜索纯属浪费（40 站就是 400 个白跑的请求）
+        if (m3u8) {
+          const searches = new Array(hotList.length);
+          let si = 0;
+          await Promise.all(
+            Array.from({ length: Math.min(3, hotList.length || 1) }, async () => {
+              while (si < hotList.length) {
+                const k = si++;
+                const h = hotList[k];
+                try {
+                  searches[k] = await doSearch(e.api, h.title, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
+                } catch {
+                  searches[k] = { title: h.title, hit: false, time: '', ep: null, ongoing: true, error: 'search failed' };
+                }
+              }
+            })
+          );
+          searchRows.push({ key: e.key, searches: searches.filter(Boolean) });
         }
-        searchRows.push({ key: e.key, searches });
+        probed.push(e);
       };
 
+      // 按 TTFB 顺序往外探，探够 topN 个达标站或时间预算用尽就收工
+      const startedAt = Date.now();
+      const enough = () => playable >= topN;
+      const outOfTime = () => Date.now() - startedAt > deepBudgetMs;
       let cursor = 0;
-      const workers = Array.from({ length: Math.min(siteConcurrency, cmsEntries.length) }, () =>
+      const workers = Array.from({ length: Math.min(siteConcurrency, Math.max(probeCap, 1)) }, () =>
         (async () => {
           let i = cursor++;
-          while (i < cmsEntries.length) {
-            await probeSiteDeep(cmsEntries[i]);
+          while (i < probeCap) {
+            if (enough() || outOfTime()) return;
+            await probeSiteDeep(pool[i]);
             i = cursor++;
           }
         })()
       );
       await Promise.all(workers);
+      stats.deepStopped = enough() ? 'enough' : outOfTime() ? 'budget' : '';
 
       const hotScores = doScoreHot(searchRows, { nowMs: Date.now(), total: Math.max(hotList.length, 1) });
-      for (const e of cmsEntries) {
+      for (const e of probed) {
         const hs = hotScores.get(e.key);
         if (hs) {
           e.coverage = hs.coverage;
@@ -2984,13 +3073,28 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
           e.hotHits = hs.hits;
         }
       }
-      stats.deepProbed = cmsEntries.length;
+      stats.deepProbed = probed.length;
+      stats.deepSkipped = Math.max(0, pool.length - probed.length);
+      stats.playFetched = fetchOk;
       stats.playMeasured = played;
       stats.playable = playable;
-      stats.hdProbed = cmsEntries.filter((e) => Number(e.height) >= 720).length;
+      stats.hdProbed = probed.filter((e) => Number(e.height) >= 720).length;
+      stats.deepFail = [...failReasons].sort((a, b) => b[1] - a[1]);
+      const stopNote =
+        stats.deepStopped === 'enough'
+          ? `（已够 ${topN} 个达标，提前收工）`
+          : stats.deepStopped === 'budget'
+            ? '（深探时间预算用尽）'
+            : '';
       logger.log(
-        `      深度探测 ${cmsEntries.length}，播放可测 ${played}，达标 ${playable}，≥720p ${stats.hdProbed}`
+        `      深度探测 ${probed.length}/${pool.length}，取到流 ${fetchOk}，播放可测 ${played}，达标 ${playable}，≥720p ${stats.hdProbed}${stopNote}`
       );
+      if (stats.deepFail.length) {
+        logger.log(
+          '      取流失败原因：' +
+            stats.deepFail.slice(0, 4).map(([k, v]) => `${k} ${v} 个`).join('，')
+        );
+      }
 
       // 硬淘汰 + 综合评分：没有播放证据的不进榜（宁缺毋滥）
       // 热片样本太少时（豆瓣只返回几部）不拿它当淘汰依据，否则误杀大量能播的站
@@ -3036,8 +3140,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     const feat = appendFeatured(config.sites, runtime.featured, blockedHosts);
     if (feat.added) {
       config.sites = feat.sites;
-      stats.featured = config.sites[config.sites.length - 1].name;
-      logger.log(`      追加豆瓣首页站：${stats.featured}`);
+      stats.featured = config.sites[0].name;
+      logger.log(`      置顶豆瓣首页站：${stats.featured}（sites[0]，FongMi 默认首页）`);
     } else if (feat.reason && feat.reason !== 'disabled') {
       logger.warn(`      豆瓣站未追加：${feat.reason}`);
     }

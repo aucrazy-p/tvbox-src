@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -280,4 +280,26 @@ test('验证通过的站不足 topN 时按实际数量返回，不补位', () =>
 test('computeFinalScore 未提供 height 时与旧值完全一致', () => {
   const x = { ok: true, ttfbMs: 100, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 200, leadScore: 1, coverage: 0.8, freshnessScore: 0.5 };
   assert.equal(computeFinalScore({ ...x, height: undefined }), computeFinalScore(x));
+});
+
+// ── 深探候选池：脚本站必须被挡在取流之外 ─────────────────────────
+// 2026-12-03 VPS：深探 40 只有 3 个可测，因为按 TTFB 取前 40 时，
+// api 是 .js 的脚本站（20~96ms）先把池子占满了，它们永远产不出 m3u8。
+test('selectDeepPool 排除 type3 脚本站，只留 CMS 直连', () => {
+  const pool = selectDeepPool([
+    { key: 'script', ok: true, kind: 'script', api: 'https://c.com/x.js', ttfbMs: 20 },
+    { key: 'cms', ok: true, kind: 'cms', api: 'https://a.com/api.php/provide/vod', ttfbMs: 500 },
+    { key: 'csp-root', ok: true, kind: 'csp', api: 'https://b.com', ttfbMs: 100 },
+    { key: 'dead', ok: false, kind: 'cms', api: 'https://d.com/api.php', ttfbMs: 10 },
+    { key: 'pan', ok: true, kind: 'cms', api: 'https://e.com/api.php', pan: 'B', ttfbMs: 30 },
+  ]);
+  assert.deepEqual(pool.map((x) => x.key), ['cms']);
+});
+
+test('selectDeepPool 按 TTFB 升序，慢站排后面', () => {
+  const pool = selectDeepPool([
+    { key: 'slow', ok: true, kind: 'cms', api: 'https://a.com/api.php', ttfbMs: 3000 },
+    { key: 'fast', ok: true, kind: 'cms', api: 'https://b.com/api.php', ttfbMs: 120 },
+  ]);
+  assert.deepEqual(pool.map((x) => x.key), ['fast', 'slow']);
 });
