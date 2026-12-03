@@ -100,3 +100,37 @@ test('豆瓣不可用时降级，不按热片覆盖淘汰', async () => {
   assert.equal(r.stats.eliminated, 0);
   assert.equal(r.stats.selected, 1, '降级时原站点应保留');
 });
+
+test('ffprobe 一次 ENOENT 后，本轮后续站不再尝试 ffprobe', async () => {
+  const seen = [];
+  const rt = structuredClone(DEFAULTS);
+  rt.play.concurrency = 1; // 串行才有确定的先后
+  const r = await runPipeline(rt, baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchConfig: async () => ({
+      config: {
+        spider: 'https://s1.com/spider.jar',
+        sites: [
+          { key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' },
+          { key: 'B', name: 'B站', type: 0, api: 'https://b.com/api' },
+        ],
+      },
+      via: 'raw',
+    }),
+    probeAll: (items) => items.map((it, i) => ({
+      key: it.key, url: it.url, ok: true, status: 200, ttfbMs: 90 + i * 10, bytes: 4096, error: '',
+    })),
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'x', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async (url, opts) => {
+      seen.push(Boolean(opts && opts.ffprobe && opts.ffprobe.enabled));
+      return {
+        ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good',
+        certExpired: false, ffprobeMissing: seen.length === 1,
+      };
+    },
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(seen, [true, false], '第一站尝试 ffprobe，ENOENT 后第二站应关闭');
+  assert.equal(r.stats.ffprobeMissing, true);
+});

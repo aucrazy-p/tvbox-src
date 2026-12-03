@@ -52,6 +52,7 @@ export const DEFAULTS = {
     concurrency: 4,      // 站间并发（单站内部仍串行）
     requirePlayable: true, // 没有播放证据不进主榜；不足 topN 就少发
     searchTimeoutMs: 10000,
+    totalMs: 0,          // 单站取流总预算；0=自动（3×searchTimeoutMs+2s）
     playbackTimeoutMs: 8000,
     ffprobe: { enabled: true, path: 'ffprobe', timeoutMs: 5000, maxBytes: 262144 },
   },
@@ -943,7 +944,7 @@ const PAN_A = new Set([
   'AListGuard', 'WebDAVGuard', 'EmbyGuard', 'EmbyDiyGuard', 'FakeAi115ShareGuard',
 ]);
 
-/** 分享搜索与磁力：可测但单列，不进主榜 */
+/** 分享搜索与磁力：探测后直接丢弃，不进榜也不单列（FongMi 放不了） */
 const PAN_B = new Set([
   'PanWebShare', 'PanWebShare123', 'PanWebShareKF', 'PanWebQu', 'PanSou',
   'SixVGuard', 'JPJGuard', 'BttwooGuard', 'SeedhubGuard', 'Jianpian', 'New6v',
@@ -1574,6 +1575,21 @@ function extractPlayUrls(raw) {
 }
 
 /**
+ * 单站取流的总时间预算。显式给了就用显式的；否则按 3 个端点
+ * 各一份完整超时 + 2s 余量推导，保证最后回退到的根地址端点
+ * 也拿得到完整超时，而不是只剩零头被误判成取流失败。
+ *
+ * @param {number} [timeoutMs] 单次请求超时，默认 12000
+ * @param {number} [totalMs] 显式总预算
+ * @returns {number} 毫秒
+ */
+export function derivePlayTotalMs(timeoutMs, totalMs) {
+  const t = Number(timeoutMs) > 0 ? Number(timeoutMs) : 12000;
+  const given = Number(totalMs);
+  return given > 0 ? given : t * 3 + 2000;
+}
+
+/**
  * 取「可播的 m3u8」。CMS 的列表接口经常不给播放地址、只给被截断的
  * `index.m3u`（少了 8），或者把真地址放在 `$$$` 后面的线路里；
  * 所以：端点回退（videolist → detail → 根）+ 全线路挑完整 m3u8 + ids 详情兜底。
@@ -1584,13 +1600,19 @@ function extractPlayUrls(raw) {
  *                    via: 'list'|'ids'|'', error: string}>}
  */
 export async function fetchPlayUrl(api, opts = {}) {
-  const { fetchImpl = fetch, timeoutMs = 12000, totalMs = 25000, probes = 2 } = opts;
+  const { fetchImpl = fetch, probes = 2 } = opts;
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 12000;
+  // 端点回退最多试 3 个，每个端点都得有完整超时才公平。
+  // 未显式给总预算时按「3 份超时 + 2s 余量」推导：否则前两个端点各耗满一个
+  // timeoutMs 后，第 3 个端点只剩零头，只有它才通的慢站会被误判失败。
+  const totalMs = derivePlayTotalMs(timeoutMs, opts.totalMs);
   const base = String(api || '').trim();
   const fail = (error) => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error });
   if (!/^https?:\/\//i.test(base)) return fail('api 不是 http 地址');
 
-  // 端点回退 + ids 探测最坏会放大成多次请求，用一个总预算兜住单站耗时
-  const deadline = Date.now() + Math.max(1000, Number(totalMs));
+  // 端点回退 + ids 探测最坏会放大成多次请求，用一个总预算兜住单站耗时。
+  // 下限只留 500ms（单次请求的最小可用额度），不设更高地板——显式配置要能被尊重。
+  const deadline = Date.now() + Math.max(500, totalMs);
   const remaining = () => deadline - Date.now();
   const budgetTimeout = () => Math.max(500, Math.min(timeoutMs, remaining()));
 
@@ -1601,17 +1623,20 @@ export async function fetchPlayUrl(api, opts = {}) {
     const s = params.toString();
     return s ? `${path}?${s}` : path;
   };
+  // reachable=false 表示域名层就没通（超时/连接失败/非 JSON）——同域名的其他端点
+  // 必然同样不通，再试只是把超时叠成两三倍；reachable=true 但没数据才值得换端点。
   const fetchList = async (url) => {
-    if (remaining() <= 0) return null;
+    if (remaining() <= 0) return { list: null, reachable: false };
     const t = budgetTimeout();
     try {
-      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: t });
-      if (!res || !res.ok) return null;
+      const { res, reached } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: t });
+      if (!res) return { list: null, reachable: reached === true };
+      if (!res.ok) return { list: null, reachable: true };
       const body = await withTimeout(res.text(), t);
       const j = JSON.parse(body);
-      return Array.isArray(j && j.list) ? j.list : null;
+      return { list: Array.isArray(j && j.list) ? j.list : null, reachable: true };
     } catch {
-      return null;
+      return { list: null, reachable: false };
     }
   };
 
@@ -1632,7 +1657,7 @@ export async function fetchPlayUrl(api, opts = {}) {
       if (!vodId || triedIds.has(vodId)) continue;
       triedIds.add(vodId);
       const one = await fetchList(withQuery('ac=detail&ids=' + encodeURIComponent(vodId)));
-      const hit = one && one[0];
+      const hit = one.list && one.list[0];
       const fullUrls = hit ? extractPlayUrls(hit.vod_play_url) : [];
       const full = fullUrls.find((u) => /^https?:\/\//i.test(u) && COMPLETE_M3U8.test(u));
       if (full) {
@@ -1644,9 +1669,11 @@ export async function fetchPlayUrl(api, opts = {}) {
 
   for (const qs of ['ac=videolist&pg=1', 'ac=detail&pg=1', '']) {
     if (remaining() <= 0) break;
-    const items = await fetchList(qs ? withQuery(qs) : base);
-    if (!items || !items.length) continue;
-    const hit = await tryEntries(items);
+    const got = await fetchList(qs ? withQuery(qs) : base);
+    // 域名层不通就别换端点了：三个端点同域名，后两个必然一样不通
+    if (!got.reachable) return fail('接口不可达');
+    if (!got.list || !got.list.length) continue;
+    const hit = await tryEntries(got.list);
     if (hit) return hit;
   }
   return fail(remaining() <= 0 ? '超时预算用尽' : '未取到 m3u8');
@@ -1976,14 +2003,20 @@ async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000, headersOve
       );
     } catch (e) {
       attempts.push(`拉取(${ua.slice(0, 8)}): ${e.message}`);
-      return { res: null, ua, ttfbMs: Date.now() - t0, attempts };
+      // 只有「域名压根解析不到 / 端口被拒」才算硬失败，其余端点必然同样不通。
+      // 超时不算：实测有站 videolist 慢到超时，但 detail 端点几百毫秒就出结果，
+      // 把超时当硬失败会直接误杀这类站。
+      const code = String(e && (e.code || (e.cause && e.cause.code)) || '');
+      const hardFail = /ENOTFOUND|ECONNREFUSED|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH/.test(code);
+      return { res: null, ua, ttfbMs: Date.now() - t0, attempts, reached: !hardFail };
     }
     const ttfbMs = Date.now() - t0;
-    if (res.ok) return { res, ua, ttfbMs, attempts };
+    if (res.ok) return { res, ua, ttfbMs, attempts, reached: true };
     attempts.push(`拉取(${ua.slice(0, 8)}): HTTP ${res.status}`);
-    if (!UA_SWITCH_STATUS.has(res.status)) return { res, ttfbMs, attempts };
+    if (!UA_SWITCH_STATUS.has(res.status)) return { res, ttfbMs, attempts, reached: true };
   }
-  return { res: null, ua: UA_LADDER[UA_LADDER.length - 1], ttfbMs: Date.now() - started, attempts };
+  // 所有 UA 都被拒：域名是通的，只是不给数据，换端点仍可能有效
+  return { res: null, ua: UA_LADDER[UA_LADDER.length - 1], ttfbMs: Date.now() - started, attempts, reached: true };
 }
 
 /** 给不理会 AbortSignal 的 Promise 也加一道超时，避免注入实现时永久悬挂 */
@@ -2166,8 +2199,8 @@ export function applyHardElimination(entries, opts = {}) {
   return (entries || []).filter((x) => {
     if (!x) return false;
     // 没有真实字节速率 = 没验证过能播；宁缺毋滥，不拿它凑数。
-    // 网盘/磁力（pan==='B'）不做播放测速，不适用这条（后面排序会直接丢弃）
-    if (requirePlayable && x.pan !== 'B' && !(Number(x.mbps) > 0)) return false;
+    // 网盘/磁力一样适用：它们本来就进不了榜，早淘汰早让计数说真话。
+    if (requirePlayable && !(Number(x.mbps) > 0)) return false;
     if (Number.isFinite(Number(x.mbps)) && Number(x.mbps) > 0 && Number(x.mbps) < minMbps) return false;
     if (Number(x.segTotal) > 0 && Number(x.segOk) === 0) return false;
     if (requireHot && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
@@ -2878,7 +2911,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         let m3u8 = '';
         try {
           // 端点回退 + 多线路挑完整 m3u8 + ids 兜底
-          const got = await doFetchPlayUrl(e.api, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
+          const got = await doFetchPlayUrl(e.api, {
+            timeoutMs: playCfg.searchTimeoutMs || 10000,
+            totalMs: playCfg.totalMs,
+          });
           if (got.ok) {
             m3u8 = got.m3u8;
             e.playVod = got.vodName;
@@ -2959,11 +2995,13 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       // 硬淘汰 + 综合评分：没有播放证据的不进榜（宁缺毋滥）
       // 热片样本太少时（豆瓣只返回几部）不拿它当淘汰依据，否则误杀大量能播的站
       const hotEnough = hotList.length >= 5 && stats.hotSource === 'douban';
+      const panDropped = entries.filter((x) => x && x.pan === 'B').length;
       const eliminated = doEliminate(entries, {
         minMbps,
         requireHot: hotEnough,
         requirePlayable,
       });
+      if (panDropped) logger.log(`      丢弃网盘/磁力 ${panDropped} 个（不进榜、不单列）`);
       stats.eliminated = entries.length - eliminated.length;
       for (const e of eliminated) {
         e.score = doFinalScore(e);
@@ -3007,7 +3045,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       runtime.publish && runtime.publish.publicBaseUrl,
       (runtime.output && runtime.output.configName) || 'Mr.Bone'
     );
-    if (mrbone) logger.log(`      多仓订阅地址：${mrbone.urls[0].url.replace(/\/config\.json$/, '/mrbone.json')}`);
+    if (mrbone) {
+      const subUrl = mrbone.urls[0].url.replace(/\/config\.json$/, '/mrbone.json');
+      logger.log(`      多仓订阅地址：${subUrl}${dryRun ? '（dry-run 未发布）' : ''}`);
+    }
     stats.blockedHosts = blockedHosts;
     stats.blockedCount = (stats.blocked || 0) + (stats.rankBlocked || 0);
     // 可疑项从全部 entries 收集，避免被淘汰的站消失在报告里

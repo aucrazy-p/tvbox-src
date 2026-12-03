@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/aucrazy-p/tvbox-src/main/deploy/ins
 | 命令 | 作用 |
 |---|---|
 | `tvbox status` | 状态 / 下次运行时间 |
-| `tvbox run` | 立即跑一次，生成 config.json |
+| `tvbox run` | 前台跑一次并实时打印步骤（`--dry-run` 只跑不发布，Ctrl-C 可中断） |
 | `tvbox paths` | 查看 JSON 完整路径 |
 | `tvbox logs` | 查看日志 |
 | `tvbox config` | 编辑 runtime.json |
@@ -93,7 +93,7 @@ node daily.mjs --help                  # 帮助
 | `source` | `extraUrls` / `retries` / `lastGoodDir` | 额外配置源、瞬态错重试次数、上次成功缓存目录 |
 | `output` | `topN` / `maxTtfbMs` / `keepRuns` / `configName` | 主榜条数（66）、接口超时、历史目录保留数、多仓显示名 |
 | `probe` | `concurrency` / `timeoutMs` | 探测并发与超时 |
-| `play` | `minMbps` / `deepProbeN` / `concurrency` / `requirePlayable` | 吞吐硬淘汰线（0.8）、深探候选池（88）、站间并发（4）、无播放证据不进榜 |
+| `play` | `minMbps` / `deepProbeN` / `concurrency` / `requirePlayable` / `totalMs` | 吞吐硬淘汰线（0.8）、深探候选池（88）、站间并发（4）、无播放证据不进榜、单站取流总预算（0=按端点数自动推导） |
 | `play.ffprobe` | `enabled` / `path` / `timeoutMs` / `maxBytes` | 清晰度 B 兜底；没装 ffprobe 自动降级为只读 RESOLUTION |
 | `featured` | `enabled` / `api` / `jar` | 豆瓣综合首页（`csp_Douban` 第三方 jar，md5 已钉死）；不计入 topN，可一键关 |
 | `filter` | `blockedHosts` / `suspiciousWarnOnly` | 主机黑名单、可疑扫描只标不删 |

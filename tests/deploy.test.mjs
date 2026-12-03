@@ -86,6 +86,16 @@ test('菜单脚本含状态/启动/停止/运行/日志/配置/测试/卸载八�
   }
 });
 
+test('菜单「立即运行」直接前台跑 node，不再等 systemctl 阻塞后才订阅日志', () => {
+  const sh = read('deploy/tvbox');
+  const body = sh.slice(sh.indexOf('cmd_run()'), sh.indexOf('cmd_start()'));
+  assert.match(body, /node "\$entry"/, '应前台直跑 node');
+  assert.match(body, /cd "\$APP_DIR"/, '应在应用目录下运行');
+  assert.doesNotMatch(body, /journalctl[^\n]*-n 0/, '不应先 systemctl start 再订阅日志——那时任务已结束，-n 0 抓不到任何行');
+  assert.match(body, /is-active --quiet "\$SERVICE"/, '应挡掉与定时任务并发');
+  assert.match(body, /"\$rc"/, '应回报退出码');
+});
+
 test('runtime.example.json 与 DEFAULTS 关键字段一致', () => {
   const eg = JSON.parse(read('runtime.example.json').replace(/^\uFEFF/, ''));
   for (const k of ['source', 'output', 'filter', 'probe', 'play', 'publish', 'schedule']) {

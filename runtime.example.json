@@ -41,6 +41,7 @@
     "concurrency": 4,
     "requirePlayable": true,
     "searchTimeoutMs": 10000,
+    "totalMs": 0,
     "playbackTimeoutMs": 8000,
     "ffprobe": { "enabled": true, "path": "ffprobe", "timeoutMs": 5000, "maxBytes": 262144 }
   },

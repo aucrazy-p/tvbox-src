@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, applyHardElimination, computeFinalScore, rankAndSelect } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -131,28 +131,104 @@ test('fetchPlayUrl 两种 ac 都空时回退到根地址', async () => {
   assert.equal(r.m3u8, 'https://p.com/f/index.m3u8');
 });
 
-test('applyHardElimination requirePlayable 不淘汰网盘/磁力单列', () => {
+test('fetchPlayUrl 域名解析不到时不再空耗其余端点', async () => {
+  let calls = 0;
+  const impl = async () => {
+    calls++;
+    throw Object.assign(new Error('getaddrinfo ENOTFOUND dead.com'), { code: 'ENOTFOUND' });
+  };
+  const r = await fetchPlayUrl('https://dead.com/api.php/provide/vod', { fetchImpl: impl, timeoutMs: 300 });
+  assert.equal(r.ok, false);
+  assert.equal(r.error, '接口不可达');
+  assert.equal(calls, 1, `三个端点同域名，不该重复请求，实际 ${calls} 次`);
+});
+
+test('fetchPlayUrl 首端点超时不算硬失败，仍试下一端点', async () => {
+  const api = 'https://slow-one.com/api.php/provide/vod';
+  const tried = [];
+  const impl = async (url) => {
+    tried.push(url);
+    if (url.includes('ac=videolist')) {
+      // 模拟服务端对 videolist 特别慢后被 abort
+      throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ list: [
+        { vod_id: 3, vod_name: '片', vod_play_url: '第01集$https://p.com/y/index.m3u8' },
+      ] }),
+    };
+  };
+  const r = await fetchPlayUrl(api, { fetchImpl: impl, timeoutMs: 500 });
+  assert.equal(r.ok, true, '超时不该导致整站被放弃');
+  assert.equal(r.via, 'list');
+  assert.ok(tried.length >= 2, `应继续试 detail 端点，实际 ${tried.length} 次`);
+});
+
+test('fetchPlayUrl 端点可达但 404 时继续试下一个端点', async () => {
+  const api = 'https://live.com/api.php/provide/vod';
+  const tried = [];
+  const impl = async (url) => {
+    tried.push(url);
+    if (url.includes('ac=videolist')) return { ok: false, status: 404, text: async () => '' };
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ list: [
+        { vod_id: 1, vod_name: '片', vod_play_url: '第01集$https://p.com/x/index.m3u8' },
+      ] }),
+    };
+  };
+  const r = await fetchPlayUrl(api, { fetchImpl: impl, timeoutMs: 500 });
+  assert.equal(r.ok, true);
+  assert.equal(r.via, 'list');
+  assert.ok(tried.length >= 2, `应继续试第二个端点，实际 ${tried.length} 次`);
+});
+
+test('applyHardElimination requirePlayable 时网盘/磁力一并淘汰（不再单列）', () => {
   const kept = applyHardElimination(
     [{ key: 'pan', pan: 'B' }, { key: 'cms', mbps: 2 }, { key: 'dead', mbps: 0 }],
     { requirePlayable: true }
   );
-  assert.deepEqual(kept.map((x) => x.key).sort(), ['cms', 'pan']);
+  assert.deepEqual(kept.map((x) => x.key), ['cms']);
 });
 
-test('fetchPlayUrl 有总预算，慢站不会把超时放大成数倍', async () => {
+test('fetchPlayUrl 总预算耗尽即停，不把 3 个端点的超时叠成 3 倍', async () => {
   const api = 'https://slow.com/api.php/provide/vod';
   let calls = 0;
-  const impl = async () => {
+  // 完全不响应的站：只有 abort 才会结束
+  const impl = (url, opts = {}) => {
     calls++;
-    await new Promise((r) => setTimeout(r, 60));
-    return { ok: false, status: 500, text: async () => '' };
+    return new Promise((_, reject) => {
+      const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      const sig = opts.signal;
+      if (sig) {
+        if (sig.aborted) return abort();
+        sig.addEventListener('abort', abort, { once: true });
+      }
+    });
   };
   const t0 = Date.now();
-  const r = await fetchPlayUrl(api, { fetchImpl: impl, timeoutMs: 500, totalMs: 200 });
+  const r = await fetchPlayUrl(api, { fetchImpl: impl, timeoutMs: 800, totalMs: 1000 });
   const cost = Date.now() - t0;
   assert.equal(r.ok, false);
-  assert.ok(cost < 600, `总耗时 ${cost}ms 应受 totalMs 约束`);
-  assert.ok(calls <= 4, `请求次数 ${calls} 应受预算约束`);
+  // 没有总预算时 3 端点 × 800ms ≈ 2400ms；有预算必须明显更短
+  assert.ok(cost < 1900, `总耗时 ${cost}ms 说明总预算没生效`);
+  assert.ok(cost >= 700, `总耗时 ${cost}ms 过短，超时等待没走到`);
+  assert.ok(calls <= 3, `请求次数 ${calls} 超过端点数`);
+});
+
+test('单站取流总预算按端点数推导，第 3 个端点不会被饿死', () => {
+  // 默认 searchTimeoutMs=10000 时，总预算必须容得下 3 个端点各跑满一次
+  const auto = derivePlayTotalMs(10000, 0);
+  assert.ok(auto >= 10000 * 3, `自动预算 ${auto}ms 不足以让 3 个端点各跑满`);
+  assert.equal(derivePlayTotalMs(12000, 0), 38000);
+  // 显式给了就尊重显式值
+  assert.equal(derivePlayTotalMs(12000, 50000), 50000);
+  // 参数缺失时退回默认 12000
+  assert.equal(derivePlayTotalMs(undefined, undefined), 38000);
+  assert.equal(derivePlayTotalMs(0, 0), 38000);
 });
 
 test('applyHardElimination requirePlayable 时淘汰没有速率证据的站', () => {

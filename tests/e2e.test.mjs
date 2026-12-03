@@ -20,7 +20,6 @@ function makeDeps(over = {}) {
   return {
     // e2e 聚焦主流程装配，深度探测由 pipeline.test.mjs 单独覆盖
     fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
-    fetchDetail: async () => ({ ok: false, list: [] }),
     fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'A', vodId: '1', via: 'list', error: '' }),
     probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', error: '' }),
     searchOne: async () => ({ hit: false, time: '', ep: null, ongoing: true, error: '' }),

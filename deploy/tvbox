@@ -96,13 +96,24 @@ cmd_status() {
 
 cmd_run() {
   need_root run
-  echo "立即运行一次（前台，实时输出）…"
-  systemctl start "$SERVICE"
-  journalctl -u "$SERVICE" -f --no-pager -n 0 &
-  local pid=$!
-  while systemctl is-active --quiet "$SERVICE"; do sleep 1; done
-  kill "$pid" 2>/dev/null || true
-  echo "运行结束。结果见 tvbox status"
+  local entry="$APP_DIR/daily.mjs"
+  [ -f "$entry" ] || { echo "找不到 $entry，先跑一次部署安装" >&2; exit 1; }
+  # 定时任务与手动运行同时写产物会互相覆盖，先挡一道
+  if systemctl is-active --quiet "$SERVICE"; then
+    echo "已有任务在跑（$SERVICE 处于 active），先等它结束。" >&2
+    echo "看进度：journalctl -u $SERVICE -f --no-pager" >&2
+    exit 1
+  fi
+  echo "立即运行一次（前台实时输出，Ctrl-C 可中断）…"
+  echo
+  ( cd "$APP_DIR" && node "$entry" "$@" )
+  local rc=$?
+  echo
+  if [ "$rc" -eq 0 ]; then
+    echo "运行结束。结果见 tvbox status"
+  else
+    echo "运行失败（退出码 $rc），上面的输出就是原因"
+  fi
 }
 
 cmd_start() {
@@ -309,7 +320,7 @@ menu() {
 
 case "${1:-}" in
   status)     cmd_status ;;
-  run)        cmd_run ;;
+  run)        shift; cmd_run "$@" ;;
   start)      cmd_start ;;
   stop)       cmd_stop ;;
   logs)       shift; cmd_logs "${1:-}" ;;
