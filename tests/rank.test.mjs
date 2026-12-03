@@ -37,13 +37,13 @@ test('存活条目超过 maxTtfbMs 的剔除', () => {
   assert.equal(out.main.length, 0);
 });
 
-test('B 类进单独分区，不进主榜', () => {
+test('B 类（网盘/磁力）直接丢弃，不进主榜也不单列', () => {
   const out = rankAndSelect(
     [e({ key: 'a', domain: 'a.com', pan: 'B' }), e({ key: 'c', domain: 'c.com' })],
     { topN: 66, maxTtfbMs: 8000 }
   );
   assert.deepEqual(out.main.map((x) => x.key), ['c']);
-  assert.deepEqual(out.panB.map((x) => x.key), ['a']);
+  assert.equal(out.panB, undefined, '不再返回 panB 分区');
 });
 
 test('按 TTFB 升序，存活优先于失败', () => {

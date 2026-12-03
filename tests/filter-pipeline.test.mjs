@@ -21,7 +21,8 @@ function deps(over = {}) {
       key: it.key, url: it.url, ok: true, status: 200, ttfbMs: 100, bytes: 4096, error: '',
     })),
     fetchDoubanHot: async () => ({ ok: false, subjects: [] }),
-    fetchDetail: async () => ({ ok: false, list: [] }),
+    // 深探走 fetchPlayUrl；这里给失败桩，避免单测打真实网络
+    fetchPlayUrl: async () => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error: 'stub' }),
     probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail' }),
     searchOne: async () => ({ hit: false, time: '', ep: null, ongoing: true }),
     scoreHotSearch: () => new Map(),

@@ -31,6 +31,18 @@ test('appendFeatured enabled=false 时不追加', () => {
   assert.equal(r.sites.length, 1);
 });
 
+test('appendFeatured jar 没有 md5 锁定时不追加', () => {
+  const r = appendFeatured([], { ...featured, jar: 'http://w.junce.dpdns.org/x.png' });
+  assert.equal(r.added, false);
+  assert.equal(r.reason, 'jar-needs-md5');
+});
+
+test('appendFeatured jar 主机命中黑名单时不追加', () => {
+  const r = appendFeatured([], { ...featured, jar: 'http://bad.example.com/x.png;md5;0123456789abcdef0123456789abcdef' }, ['bad.example.com']);
+  assert.equal(r.added, false);
+  assert.equal(r.reason, 'jar-blocked');
+});
+
 test('appendFeatured key 与已有站点冲突时不追加并给出原因', () => {
   const sites = [{ key: 'mrbone-douban', name: 'x', type: 1, api: 'https://x.com' }];
   const r = appendFeatured(sites, featured);

@@ -48,7 +48,14 @@ https://<你的域名>/mrbone.json
 `mrbone.json` 内容形如 `{"urls":[{"name":"Mr.Bone","url":".../config.json"}]}`。
 单仓 `config.json` 顶层的 `name` FongMi 不读（源码 `VodConfig.parseConfig` 只认
 logo/assrt/notice/danmaku），订阅名是本地添加时写入数据库的，所以只能靠多仓的
-`urls[].name` 携带。生成条件：`publish.publicBaseUrl` 非空。
+`urls[].name` 携带。
+
+生成条件是 `publish.publicBaseUrl` 非空，**填你自己的域名**（示例文件里故意留空，
+避免新机器生成指向别人服务器的地址）：
+
+```json
+"publish": { "publicBaseUrl": "https://你的域名", ... }
+```
 
 **已装机器的日常更新**（`git pull` 只更新代码，菜单命令是安装时的副本，要一起刷新）：
 

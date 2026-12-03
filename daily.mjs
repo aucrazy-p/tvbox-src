@@ -1584,17 +1584,30 @@ function extractPlayUrls(raw) {
  *                    via: 'list'|'ids'|'', error: string}>}
  */
 export async function fetchPlayUrl(api, opts = {}) {
-  const { fetchImpl = fetch, timeoutMs = 12000, probes = 2 } = opts;
+  const { fetchImpl = fetch, timeoutMs = 12000, totalMs = 25000, probes = 2 } = opts;
   const base = String(api || '').trim();
   const fail = (error) => ({ ok: false, m3u8: '', vodName: '', vodId: '', via: '', error });
   if (!/^https?:\/\//i.test(base)) return fail('api 不是 http 地址');
 
-  const withQuery = (qs) => base + (base.includes('?') ? '&' : '?') + qs;
+  // 端点回退 + ids 探测最坏会放大成多次请求，用一个总预算兜住单站耗时
+  const deadline = Date.now() + Math.max(1000, Number(totalMs));
+  const remaining = () => deadline - Date.now();
+  const budgetTimeout = () => Math.max(500, Math.min(timeoutMs, remaining()));
+
+  const withQuery = (qs) => {
+    const [path, query = ''] = base.split('?');
+    const params = new URLSearchParams(query);
+    for (const [k, v] of new URLSearchParams(qs)) params.set(k, v);
+    const s = params.toString();
+    return s ? `${path}?${s}` : path;
+  };
   const fetchList = async (url) => {
+    if (remaining() <= 0) return null;
+    const t = budgetTimeout();
     try {
-      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
+      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: t });
       if (!res || !res.ok) return null;
-      const body = await withTimeout(res.text(), timeoutMs);
+      const body = await withTimeout(res.text(), t);
       const j = JSON.parse(body);
       return Array.isArray(j && j.list) ? j.list : null;
     } catch {
@@ -1630,12 +1643,13 @@ export async function fetchPlayUrl(api, opts = {}) {
   };
 
   for (const qs of ['ac=videolist&pg=1', 'ac=detail&pg=1', '']) {
+    if (remaining() <= 0) break;
     const items = await fetchList(qs ? withQuery(qs) : base);
     if (!items || !items.length) continue;
     const hit = await tryEntries(items);
     if (hit) return hit;
   }
-  return fail('未取到 m3u8');
+  return fail(remaining() <= 0 ? '超时预算用尽' : '未取到 m3u8');
 }
 
 /**
@@ -2151,8 +2165,9 @@ export function applyHardElimination(entries, opts = {}) {
   const { minMbps = 0.8, requireHot = false, requirePlayable = false } = opts;
   return (entries || []).filter((x) => {
     if (!x) return false;
-    // 没有真实字节速率 = 没验证过能播；宁缺毋滥，不拿它凑数
-    if (requirePlayable && !(Number(x.mbps) > 0)) return false;
+    // 没有真实字节速率 = 没验证过能播；宁缺毋滥，不拿它凑数。
+    // 网盘/磁力（pan==='B'）不做播放测速，不适用这条（后面排序会直接丢弃）
+    if (requirePlayable && x.pan !== 'B' && !(Number(x.mbps) > 0)) return false;
     if (Number.isFinite(Number(x.mbps)) && Number(x.mbps) > 0 && Number(x.mbps) < minMbps) return false;
     if (Number(x.segTotal) > 0 && Number(x.segOk) === 0) return false;
     if (requireHot && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
@@ -2163,27 +2178,28 @@ export function applyHardElimination(entries, opts = {}) {
 /**
  * 域名归并 + 分档排序 + Top N。
  *
- * 分三档：存活且在阈值内按 TTFB 升序 → 失败的不剔除只降级排尾并标注 →
- * B 类网盘/磁力单独分区不占主榜名额。
+ * 分两档：存活且在阈值内按 TTFB 升序 → 失败的不剔除只降级排尾并标注。
+ * B 类网盘/磁力站直接丢弃（FongMi 放不了，用户明确不要单列）。
  *
  * @param {object[]} entries
  * @param {{topN?: number, maxTtfbMs?: number}} [opts]
- * @returns {{main: object[], panB: object[]}}
+ * @returns {{main: object[], blocked: object[]}}
  */
 export function rankAndSelect(entries, opts = {}) {
   const { topN = 66, maxTtfbMs = 8000, useScore = false, blockedHosts = [], requirePlayable = false } = opts;
 
-  const panB = [];
   const candidates = [];
   const blocked = [];
   for (const x of entries) {
     if (!x) continue;
+    // 网盘/磁力站：不单列、不进主榜，直接丢弃（FongMi 里放不了，用户明确不要）
+    if (x.pan === 'B') continue;
     const domainBlocked = (x.domain || '') && blockedHosts.some((p) => matchHost(x.domain, p));
     if (blockedHosts.length && (domainBlocked || isBlocked(x.api || '', blockedHosts) || isBlocked(x.url || '', blockedHosts))) {
       blocked.push(x);
       continue;
     }
-    (x.pan === 'B' ? panB : candidates).push(x);
+    candidates.push(x);
   }
 
   // 宁缺毋滥：没有播放证据的站不进主榜（不足 topN 就少发）
@@ -2197,7 +2213,14 @@ export function rankAndSelect(entries, opts = {}) {
       const d = x.domain || '';
       if (!d) continue;
       const prev = byDomain.get(d);
-      if (!prev || compareEntry(x, prev) < 0) byDomain.set(d, x);
+      // 同域名优先留「已验证可播」的那条，再比 TTFB
+      const better = !prev || (() => {
+        const av = Number(x.mbps) > 0 ? 1 : 0;
+        const bv = Number(prev.mbps) > 0 ? 1 : 0;
+        if (av !== bv) return av > bv;
+        return compareEntry(x, prev) < 0;
+      })();
+      if (better) byDomain.set(d, x);
     }
     const sorted = useScore
       ? [...byDomain.values()].sort((a, b) => {
@@ -2213,7 +2236,7 @@ export function rankAndSelect(entries, opts = {}) {
     return sorted.map((x) => ({ ...x, name: decorateName(x) }));
   };
 
-  return { main: pick(pool).slice(0, topN), panB: pick(panB), blocked };
+  return { main: pick(pool).slice(0, topN), blocked };
 }
 
 /** 只把 FongMi 认识的字段写进产物，内部字段（domain、ttfbMs、来源等）一律不落盘 */
@@ -2236,12 +2259,18 @@ export function buildConfig(entries, spider = '') {
  * 关闭、缺 api/jar、key 冲突都不追加，返回原因供日志使用。
  * @returns {{sites: object[], added: boolean, reason?: string}}
  */
-export function appendFeatured(sites, featured) {
+export function appendFeatured(sites, featured, blockedHosts = []) {
   const list = Array.isArray(sites) ? sites : [];
   if (!featured || featured.enabled === false) return { sites: list, added: false, reason: 'disabled' };
   const api = String(featured.api || '').trim();
   const jar = String(featured.jar || '').trim();
   if (!api || !jar) return { sites: list, added: false, reason: 'missing-api-or-jar' };
+  // 第三方 jar 必须自带 md5 锁定，否则内容被替换也发现不了
+  if (!/;md5;[0-9a-f]{32}/i.test(jar)) return { sites: list, added: false, reason: 'jar-needs-md5' };
+  const jarHost = safeHost(jar.split(';')[0]);
+  if (jarHost && Array.isArray(blockedHosts) && blockedHosts.some((p) => matchHost(jarHost, p))) {
+    return { sites: list, added: false, reason: 'jar-blocked' };
+  }
   const key = String(featured.key || 'mrbone-douban');
   if (list.some((s) => s && s.key === key)) return { sites: list, added: false, reason: 'duplicate-key' };
 
@@ -2283,7 +2312,6 @@ export function renderReport(entries, stats = {}) {
     ['探测目标', stats.total],
     ['存活', stats.alive],
     ['入榜', stats.selected],
-    ['网盘/磁力（单列）', stats.panB],
     ['配置源数', stats.sources],
     ['站点总数', stats.sites],
     ['csp 提取成功', stats.cspResolved],
@@ -2628,7 +2656,6 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     buildProbeTarget: doBuildTarget = buildProbeTarget,
     probeAll: doProbeAll = probeAll,
     fetchDoubanHot: doDouban = fetchDoubanHot,
-    fetchDetail: doFetchDetail = fetchDetail,
     fetchPlayUrl: doFetchPlayUrl = fetchPlayUrl,
     probePlayback: doPlayback = probePlayback,
     searchOne: doSearch = searchOne,
@@ -2846,10 +2873,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       const searchRows = [];
       let played = 0;
       let playable = 0;
-      const probeOne = async (e) => {
+      let ffprobeOff = false; // 一次 ENOENT 后，本轮不再逐站 spawn
+      const probeSiteDeep = async (e) => {
         let m3u8 = '';
         try {
-          // 两段式：列表给截断的 index.m3u 时，再用 vod_id 取完整地址
+          // 端点回退 + 多线路挑完整 m3u8 + ids 兜底
           const got = await doFetchPlayUrl(e.api, { timeoutMs: playCfg.searchTimeoutMs || 10000 });
           if (got.ok) {
             m3u8 = got.m3u8;
@@ -2865,7 +2893,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
               referer: e.api,
               timeoutMs: playCfg.playbackTimeoutMs || 8000,
               minMbps,
-              ffprobe: playCfg.ffprobe,
+              ffprobe: ffprobeOff ? { ...(playCfg.ffprobe || {}), enabled: false } : playCfg.ffprobe,
             });
             e.mbps = pb.mbps;
             e.segOk = pb.segOk;
@@ -2876,7 +2904,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             e.height = pb.height;
             e.resolution = pb.resolution;
             e.resolutionSource = pb.resolutionSource;
-            if (pb.ffprobeMissing) stats.ffprobeMissing = true;
+            if (pb.ffprobeMissing) {
+              stats.ffprobeMissing = true;
+              ffprobeOff = true;
+            }
             if (pb.mbps > 0) played++;
             if (pb.ok) playable++;
           } catch {
@@ -2900,7 +2931,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         (async () => {
           let i = cursor++;
           while (i < cmsEntries.length) {
-            await probeOne(cmsEntries[i]);
+            await probeSiteDeep(cmsEntries[i]);
             i = cursor++;
           }
         })()
@@ -2946,7 +2977,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     }
 
     step(8, '排序归并…');
-    const { main, panB, blocked: rankBlocked } = doRank(entries, {
+    const { main, blocked: rankBlocked } = doRank(entries, {
       topN: runtime.output.topN,
       maxTtfbMs: runtime.output.maxTtfbMs,
       useScore: stats.useScore === true,
@@ -2955,17 +2986,16 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     });
     if (rankBlocked && rankBlocked.length) stats.rankBlocked = rankBlocked.length;
     stats.selected = main.length;
-    stats.panB = panB.length;
     if (stats.requirePlayable && main.length < Number(runtime.output.topN)) {
       stats.shortfall = Number(runtime.output.topN) - main.length;
       logger.warn(`      验证通过只有 ${main.length} 个，未凑满 ${runtime.output.topN}（不补位）`);
     }
-    logger.log(`      主榜 ${main.length}，网盘/磁力单列 ${panB.length}`);
+    logger.log(`      主榜 ${main.length}`);
 
     step(9, '组装、写入与发布…');
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
-    const feat = appendFeatured(config.sites, runtime.featured);
+    const feat = appendFeatured(config.sites, runtime.featured, blockedHosts);
     if (feat.added) {
       config.sites = feat.sites;
       stats.featured = config.sites[config.sites.length - 1].name;
@@ -2977,6 +3007,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       runtime.publish && runtime.publish.publicBaseUrl,
       (runtime.output && runtime.output.configName) || 'Mr.Bone'
     );
+    if (mrbone) logger.log(`      多仓订阅地址：${mrbone.urls[0].url.replace(/\/config\.json$/, '/mrbone.json')}`);
     stats.blockedHosts = blockedHosts;
     stats.blockedCount = (stats.blocked || 0) + (stats.rankBlocked || 0);
     // 可疑项从全部 entries 收集，避免被淘汰的站消失在报告里

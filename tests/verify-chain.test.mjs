@@ -131,6 +131,30 @@ test('fetchPlayUrl 两种 ac 都空时回退到根地址', async () => {
   assert.equal(r.m3u8, 'https://p.com/f/index.m3u8');
 });
 
+test('applyHardElimination requirePlayable 不淘汰网盘/磁力单列', () => {
+  const kept = applyHardElimination(
+    [{ key: 'pan', pan: 'B' }, { key: 'cms', mbps: 2 }, { key: 'dead', mbps: 0 }],
+    { requirePlayable: true }
+  );
+  assert.deepEqual(kept.map((x) => x.key).sort(), ['cms', 'pan']);
+});
+
+test('fetchPlayUrl 有总预算，慢站不会把超时放大成数倍', async () => {
+  const api = 'https://slow.com/api.php/provide/vod';
+  let calls = 0;
+  const impl = async () => {
+    calls++;
+    await new Promise((r) => setTimeout(r, 60));
+    return { ok: false, status: 500, text: async () => '' };
+  };
+  const t0 = Date.now();
+  const r = await fetchPlayUrl(api, { fetchImpl: impl, timeoutMs: 500, totalMs: 200 });
+  const cost = Date.now() - t0;
+  assert.equal(r.ok, false);
+  assert.ok(cost < 600, `总耗时 ${cost}ms 应受 totalMs 约束`);
+  assert.ok(calls <= 4, `请求次数 ${calls} 应受预算约束`);
+});
+
 test('applyHardElimination requirePlayable 时淘汰没有速率证据的站', () => {
   const list = [
     { key: 'a', mbps: 0 },

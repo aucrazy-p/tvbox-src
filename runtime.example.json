@@ -55,7 +55,7 @@
     "quickSearch": 0
   },
   "publish": {
-    "publicBaseUrl": "https://fm.785211.xyz",
+    "publicBaseUrl": "",
     "local": {
       "enabled": true,
       "dir": "/www/wwwroot/tvbox"
