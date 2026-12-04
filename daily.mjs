@@ -2395,7 +2395,11 @@ export function renderReport(entries, stats = {}) {
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
     ['未凑满 topN 缺口', stats.shortfall || undefined],
-    ['硬淘汰', stats.eliminated],
+    ['硬淘汰', stats.eliminated === undefined
+      ? undefined
+      : stats.eliminatedUnprobed
+        ? `${stats.eliminated}（其中 ${stats.eliminatedUnprobed} 个未参与播放验证）`
+        : stats.eliminated],
   ];
   for (const [k, v] of rows) {
     if (v !== undefined) lines.push(`- ${k}：${v}`);
@@ -2932,6 +2936,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       });
     }
 
+    // 淘汰会把 entries 原地替换成入榜结果；报告里的可疑项要覆盖被淘汰的站，
+    // 所以在这里留一份全量快照（块内赋值，块外读取）。
+    let entriesAll = null;
     const playCfg = runtime.play || {};
     if (playCfg.enabled !== false) {
       step(7, '播放性与热片深度探测…');
@@ -3058,7 +3065,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
           searchRows.push({ key: e.key, searches: searches.filter(Boolean) });
           hitCount = searches.filter((s) => s && s.hit).length;
         }
-        // 入榜预估：与 rankAndSelect/applyHardElimination 同口径（可播 + 热片命中 + TTFB + 同域唯一）
+        // 入榜预估：故意比 applyHardElimination 的「mbps>0」更严（要求 pb.ok 达标），
+        // 宁可多探几个也不会少发；同域只算一个，与 rankAndSelect 的去重口径一致。
         if (siteOk && (!needHot || hitCount > 0) && Number(e.ttfbMs) <= maxTtfb) {
           const d = e.domain || '';
           if (d && !eligibleDomains.has(d)) {
@@ -3126,6 +3134,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       // 硬淘汰 + 综合评分：没有播放证据的不进榜（宁缺毋滥）
       // 热片样本太少时（豆瓣只返回几部）不拿它当淘汰依据，否则误杀大量能播的站
       const hotEnough = hotList.length >= 5 && stats.hotSource === 'douban';
+      entriesAll = entries.slice();
       const panDropped = entries.filter((x) => x && x.pan === 'B').length;
       const eliminated = doEliminate(entries, {
         minMbps,
@@ -3134,6 +3143,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       });
       if (panDropped) logger.log(`      丢弃网盘/磁力 ${panDropped} 个（不进榜、不单列）`);
       stats.eliminated = entries.length - eliminated.length;
+      // 「硬淘汰」里绝大多数是从没进过深探池的站（既没 mbps 也没 deepError），
+      // 不拆出来会被读成「几千个站测速都不及格」。单列一个「未参与验证」的计数。
+      const keptRefs = new Set(eliminated);
+      stats.eliminatedUnprobed = entries.filter(
+        (x) => x && !keptRefs.has(x) && !(Number(x.mbps) > 0) && !x.deepError
+      ).length;
       for (const e of eliminated) {
         e.score = doFinalScore(e);
         e.verified = Number(e.mbps) > 0;
@@ -3182,8 +3197,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     }
     stats.blockedHosts = blockedHosts;
     stats.blockedCount = (stats.blocked || 0) + (stats.rankBlocked || 0);
-    // 可疑项从全部 entries 收集，避免被淘汰的站消失在报告里
-    stats.suspicious = entries
+    // 可疑项从淘汰前的全量快照收集，避免被淘汰的站消失在报告里
+    stats.suspicious = (entriesAll || entries)
       .filter((x) => x && Array.isArray(x.warnings) && x.warnings.length)
       .map((x) => ({ name: x.name, domain: x.domain, warnings: x.warnings }));
     const report = doRender(main, stats);

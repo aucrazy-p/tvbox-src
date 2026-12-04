@@ -83,6 +83,41 @@ install_ffmpeg() {
   say "ffmpeg 安装完成：$(ffprobe -version 2>/dev/null | head -1)"
 }
 
+# ── 3.5 runtime.json 与新版播放配置对齐检查（只提示，不改文件）─────
+# 升级场景：旧的 runtime.json 里 play.deepProbeN 可能还是 40，而新逻辑会
+# 严格执行这个上限——深探最多只覆盖 40 个站，榜单一定填不满。这里只告警，
+# 是否改成 0 由用户决定（改配置属于用户的资产，安装脚本不擅自动）。
+check_runtime_play() {
+  [ -f "$APP_DIR/runtime.json" ] || return 0
+  local msg
+  msg=$(node -e '
+    const fs = require("fs");
+    const out = [];
+    try {
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const p = c.play || {};
+      const topN = Number((c.output && c.output.topN) || 66);
+      const n = Number(p.deepProbeN || 0);
+      if (n > 0 && n < topN) {
+        out.push("play.deepProbeN=" + n + " 小于 topN=" + topN + "，深探最多只覆盖 " + n + " 个站，榜单很可能填不满；新版建议设 0（探完整个 CMS 池，耗时由 deepBudgetMs 兜住）");
+      }
+      if (p.requirePlayable === false) {
+        out.push("play.requirePlayable=false，未验证可播的站也会进榜；要「宁缺毋滥」应设为 true");
+      }
+    } catch {}
+    process.stdout.write(out.join("\n"));
+  ' "$APP_DIR/runtime.json" 2>/dev/null) || msg=""
+  if [ -n "$msg" ]; then
+    printf '%s\n' "$msg" | while IFS= read -r line; do
+      [ -n "$line" ] && warn "$line"
+    done
+    if printf '%s' "$msg" | grep -q deepProbeN; then
+      warn "改法：sed -i 's/\"deepProbeN\": *[0-9]*/\"deepProbeN\": 0/' $APP_DIR/runtime.json"
+    fi
+  fi
+  return 0
+}
+
 # ── 4. systemd + 菜单 ────────────────────────────────────────────
 install_systemd() {
   say "安装 systemd 单元与菜单命令…"
@@ -127,6 +162,7 @@ print_result() {
 
 install_node
 install_code
+check_runtime_play
 install_ffmpeg
 install_systemd
 print_result

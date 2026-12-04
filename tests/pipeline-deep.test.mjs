@@ -55,6 +55,29 @@ test('吞吐低于门槛的站被硬淘汰，不入主榜', async () => {
   }));
   assert.equal(r.exitCode, 0);
   assert.ok(r.stats.eliminated >= 1, 'eliminated=' + r.stats.eliminated);
+  assert.equal(r.stats.eliminatedUnprobed, 0, '深探过的站被淘汰，不算「未参与验证」');
+});
+
+test('未进深探池的脚本站在 requirePlayable 下被剔除，单独计入 eliminatedUnprobed', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchConfig: async () => ({
+      config: {
+        spider: 'https://s1.com/spider.jar',
+        sites: [
+          { key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' },
+          { key: 'B', name: 'B站', type: 3, api: 'https://b.com/site.js' },
+        ],
+      },
+      via: 'raw',
+    }),
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.deepPool, 1, '脚本站不进深探池');
+  assert.equal(r.stats.eliminatedUnprobed, 1, '脚本站计入「未参与播放验证」');
 });
 
 test('热片覆盖为 0 的站被淘汰（豆瓣可用且样本 >=5 部）', async () => {
