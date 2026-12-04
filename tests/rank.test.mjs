@@ -196,6 +196,6 @@ test('renderReport 汇总含深探候选/取到流，并单列取流失败原因
   });
   assert.match(md, /深度探测站点：300（候选 300，未探 0）/);
   assert.match(md, /取到播放地址：40/);
-  assert.match(md, /## 取流失败原因/);
+  assert.match(md, /## 取流\/播放失败原因/);
   assert.match(md, /未取到 m3u8：180 个/);
 });

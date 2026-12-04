@@ -1608,6 +1608,23 @@ export function derivePlayTotalMs(timeoutMs, totalMs) {
 }
 
 /**
+ * 播放请求的 Referer 用站点根（`https://host/`），不用完整接口地址。
+ * 浏览器发 Referer 默认只带 origin，CDN 防盗链也多按域名前缀校验；
+ * 传 `.../api.php/provide/vod/?ac=list` 反而容易被判成非法来源。
+ *
+ * @param {string} api CMS 接口地址
+ * @returns {string} 站点根地址（解析失败时原样返回）
+ */
+export function siteReferer(api) {
+  const s = String(api || '').trim();
+  try {
+    return new URL(s).origin + '/';
+  } catch {
+    return s;
+  }
+}
+
+/**
  * 取「可播的 m3u8」。CMS 的列表接口经常不给播放地址、只给被截断的
  * `index.m3u`（少了 8），或者把真地址放在 `$$$` 后面的线路里；
  * 所以：端点回退（videolist → detail → 根）+ 全线路挑完整 m3u8 + ids 详情兜底。
@@ -1910,6 +1927,9 @@ export async function probePlayback(m3u8Url, opts = {}) {
 
   const measures = [];
   let firstTtfb = 0;
+  // 分片失败的具体原因：HTTP 403（防盗链）、超时、空响应 处置方式完全不同，
+  // 统一塞进「所有分片均下载失败」等于把线索丢掉。
+  const segFails = [];
   // 首片前若干字节：master 没写 RESOLUTION 时交给 ffprobe 读宽高
   let headBytes = null;
   const measureOne = async (url, idx) => {
@@ -1921,7 +1941,10 @@ export async function probePlayback(m3u8Url, opts = {}) {
         fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) }),
         timeoutMs
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        segFails.push(`HTTP ${res.status}`);
+        return;
+      }
       const ttfb = Date.now() - t0;
       if (idx === 0) firstTtfb = ttfb;
       const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null;
@@ -1941,8 +1964,10 @@ export async function probePlayback(m3u8Url, opts = {}) {
       if (keep && keep.length) headBytes = Buffer.concat(keep);
       const cost = Date.now() - t0;
       if (cost > 0 && bytes > 0) measures.push({ bytes, cost });
-    } catch {
-      /* 单片失败只记 segOk，不影响其他片 */
+      else segFails.push(bytes > 0 ? '零耗时' : '空响应');
+    } catch (err) {
+      /* 单片失败只记 segOk，不影响其他片；但要留下原因 */
+      segFails.push(segFailLabel(err));
     }
   };
 
@@ -1981,7 +2006,10 @@ export async function probePlayback(m3u8Url, opts = {}) {
   result.segOk = measures.length;
   if (!measures.length) {
     await finishClarity();
-    result.error = '所有分片均下载失败';
+    // 只留前两种最有代表性的原因，避免一条错误信息过长
+    const uniq = [...new Set(segFails)].slice(0, 2);
+    if (uniq.length) result.segFails = uniq;
+    result.error = uniq.length ? `分片失败(${uniq.join('/')})` : '所有分片均下载失败';
     return result;
   }
   const totalBytes = measures.reduce((a, m) => a + m.bytes, 0);
@@ -2035,6 +2063,23 @@ async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000, headersOve
   }
   // 所有 UA 都被拒：域名是通的，只是不给数据，换端点仍可能有效
   return { res: null, ua: UA_LADDER[UA_LADDER.length - 1], ttfbMs: Date.now() - started, attempts, reached: true };
+}
+
+/**
+ * 把分片请求的异常归一成短标签，供失败原因统计。
+ * 402/403 多是 CDN 防盗链（Referer/UA 不对），超时是线路或源站慢，两者处置完全不同。
+ */
+function segFailLabel(err) {
+  const name = String((err && err.name) || '');
+  const code = String((err && (err.code || (err.cause && err.cause.code))) || '');
+  const msg = String((err && err.message) || err || '');
+  const all = `${code} ${msg}`;
+  if (name === 'TimeoutError' || /timeout/i.test(msg) || /TIMEOUT/i.test(code)) return '超时';
+  if (/ECONNRESET|EPIPE|ECONNABORTED|UND_ERR_SOCKET/i.test(all)) return '连接中断';
+  if (/ENOTFOUND|EAI_AGAIN/i.test(all)) return 'DNS 失败';
+  if (/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(all)) return '证书错误';
+  if (code) return code;
+  return '网络错误';
 }
 
 /** 给不理会 AbortSignal 的 Promise 也加一道超时，避免注入实现时永久悬挂 */
@@ -2407,11 +2452,11 @@ export function renderReport(entries, stats = {}) {
 
   lines.push('');
   if (Array.isArray(stats.deepFail) && stats.deepFail.length) {
-    lines.push('## 取流失败原因');
+    lines.push('## 取流/播放失败原因');
     lines.push('');
     for (const [k, v] of stats.deepFail.slice(0, 8)) lines.push(`- ${k}：${v} 个`);
     lines.push('');
-    lines.push('取流失败=接口给不出可直接播放的 m3u8（播放页/网页地址/无占位），这类站在 FongMi 里同样放不了。');
+    lines.push('取流失败=接口给不出可直接播放的 m3u8（播放页/网页地址/无占位）；播不出来=拿到了 m3u8 但分片下不动（防盗链/超时/源站慢）。两者在 FongMi 里都放不了。');
   }
 
   if (Array.isArray(stats.blockedHosts) && stats.blockedHosts.length) {
@@ -2743,6 +2788,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     fetchDoubanHot: doDouban = fetchDoubanHot,
     fetchPlayUrl: doFetchPlayUrl = fetchPlayUrl,
     probePlayback: doPlayback = probePlayback,
+    playReferer: doSiteReferer = siteReferer,
     searchOne: doSearch = searchOne,
     scoreHotSearch: doScoreHot = scoreHotSearch,
     applyHardElimination: doEliminate = applyHardElimination,
@@ -3010,7 +3056,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         if (m3u8) {
           try {
             const pb = await doPlayback(m3u8, {
-              referer: e.api,
+              referer: doSiteReferer(e.api),
               timeoutMs: playCfg.playbackTimeoutMs || 8000,
               minMbps,
               ffprobe: ffprobeOff ? { ...(playCfg.ffprobe || {}), enabled: false } : playCfg.ffprobe,
@@ -3033,7 +3079,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             siteOk = pb.ok === true;
             if (!(pb.mbps > 0)) {
               e.deepError = pb.error || '测不到吞吐';
-              addReason('播不出来');
+              // 细分到具体原因：HTTP 403 是防盗链（换 Referer/UA 可能救），
+              // 超时是线路慢，两者处置完全不同，不能笼统算一类。
+              addReason(`播不出来：${String(e.deepError).slice(0, 22)}`);
             } else if (!pb.ok) {
               // 有吞吐但没达标：分片没下全 or 吞吐低于门槛，分开记才能解释「可测-达标」的差额
               addReason(Number(pb.segOk) < Number(pb.segTotal) ? '分片不全' : '吞吐不足');

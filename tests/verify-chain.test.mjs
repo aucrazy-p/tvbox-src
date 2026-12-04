@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -302,4 +302,44 @@ test('selectDeepPool 按 TTFB 升序，慢站排后面', () => {
     { key: 'fast', ok: true, kind: 'cms', api: 'https://b.com/api.php', ttfbMs: 120 },
   ]);
   assert.deepEqual(pool.map((x) => x.key), ['fast', 'slow']);
+});
+
+/** 造一个播放测试用的假 fetch：m3u8 正常，分片按参数成功/403/抛错 */
+function playFetch({ segOk = true, segStatus = 200, throwErr = null } = {}) {
+  return async (url) => {
+    if (String(url).endsWith('.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg0.ts\n#EXTINF:10,\nseg1.ts\n#EXTINF:10,\nseg2.ts\n',
+      };
+    }
+    if (throwErr) throw throwErr;
+    if (!segOk) return { ok: false, status: segStatus, text: async () => '' };
+    return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('x'.repeat(2048)) };
+  };
+}
+
+test('probePlayback 分片 403 时错误带上 HTTP 状态，不再笼统说全失败', async () => {
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: playFetch({ segOk: false, segStatus: 403 }),
+  });
+  assert.equal(r.mbps, 0);
+  assert.match(r.error, /HTTP 403/);
+  assert.deepEqual(r.segFails, ['HTTP 403']);
+});
+
+test('probePlayback 分片超时时错误信息标明超时', async () => {
+  const err = Object.assign(new Error('timeout after 8000ms'), { name: 'TimeoutError' });
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: playFetch({ throwErr: err }),
+  });
+  assert.equal(r.mbps, 0);
+  assert.match(r.error, /超时/);
+});
+
+test('siteReferer 取站点根，丢掉接口路径与查询串', () => {
+  assert.equal(siteReferer('https://a.com/api.php/provide/vod/?ac=list'), 'https://a.com/');
+  assert.equal(siteReferer('not-a-url'), 'not-a-url');
 });
