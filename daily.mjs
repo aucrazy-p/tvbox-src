@@ -1403,6 +1403,10 @@ export function scoreHotSearch(all, opts = {}) {
     const searches = (row.searches || []).filter((s) => s && s.hit);
     const hits = searches.length;
     const coverage = total > 0 ? Number((hits / total).toFixed(4)) : 0;
+    // 「搜索到底问没问到源站」决定 coverage=0 可不可信：
+    // error 为空 = 源站确实答了（答「没有」也是一种答案）。9 次全报错时
+    // coverage 照样是 0，但那是尺子坏了，不能据此判定站里没片。
+    const validSearches = (row.searches || []).filter((s) => s && !s.error).length;
     let freshSum = 0;
     let freshCount = 0;
     let leadSum = 0;
@@ -1419,6 +1423,7 @@ export function scoreHotSearch(all, opts = {}) {
     out.set(row.key, {
       coverage,
       hits,
+      validSearches,
       freshnessScore: freshCount ? Number((freshSum / freshCount).toFixed(4)) : 0,
       leadScore: leadCount ? Number((leadSum / leadCount).toFixed(4)) : 0,
       evaluated: freshCount > 0,
@@ -1869,33 +1874,52 @@ export async function probePlayback(m3u8Url, opts = {}) {
 
   let text = null;
   let usedBase = m3u8Url;
+  // 索引拉通后用的那组请求头，分片沿用同一组（防盗链基本按同一套规则判索引和分片）
+  let chosenHeaders = headers;
   const tried = [];
   const candidates = [m3u8Url];
   if (String(m3u8Url).startsWith('https://')) candidates.push(String(m3u8Url).replace(/^https:\/\//i, 'http://'));
-  for (const u of candidates) {
-    const t0 = Date.now();
-    try {
-      const res = await withTimeout(
-        fetchImpl(u, { headers, signal: AbortSignal.timeout(timeoutMs) }),
-        timeoutMs
-      );
-      result.indexTtfbMs = Date.now() - t0;
-      if (!res.ok) {
-        result.error = `HTTP ${res.status}`;
-        continue;
+
+  // 索引请求头候选。VPS 实测 216 个站取到流、却有 144 个卡在索引 403/444/404，
+  // 而之前只有「okhttp + 站点 Referer」这一种头，被拒就判死。
+  // 顺序按「最接近 FongMi 真实播放处境」排：先 okhttp+Referer（浏览器行为），
+  // 再 okhttp 无 Referer（ExoPlayer 行为），最后才用 TVBox/浏览器 UA 兜底。
+  const headerSets = [headers];
+  if (referer) headerSets.push({ 'User-Agent': UA_OKHTTP });
+  headerSets.push({ 'User-Agent': UA_LADDER[1], ...(referer ? { Referer: referer } : {}) });
+  if (referer) headerSets.push({ 'User-Agent': UA_LADDER[1] });
+  headerSets.push({ 'User-Agent': UA_BROWSER });
+
+  urlLoop: for (const u of candidates) {
+    for (const hs of headerSets) {
+      const t0 = Date.now();
+      try {
+        const res = await withTimeout(
+          fetchImpl(u, { headers: hs, signal: AbortSignal.timeout(timeoutMs) }),
+          timeoutMs
+        );
+        result.indexTtfbMs = Date.now() - t0;
+        if (!res.ok) {
+          result.error = `HTTP ${res.status}`;
+          // 404 说明地址本身不对，换请求头没意义，直接换下一个 URL（https→http）
+          if (!REFERER_STRIP_STATUS.has(res.status)) continue urlLoop;
+          continue;
+        }
+        text = await withTimeout(res.text(), timeoutMs);
+        usedBase = u;
+        chosenHeaders = hs;
+        break urlLoop;
+      } catch (e) {
+        tried.push(String((e && e.message) || e));
+        if (isCertError(e)) result.certExpired = true;
+        let code = e && e.cause && e.cause.code;
+        if (!code && /^https:/i.test(u)) code = (String(e.message).match(/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/)) ? 'CERT_HAS_EXPIRED' : '';
+        if (code && !isCertError(e) && !/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(String(code))) {
+          result.error = String(code);
+        }
+        // 网络层失败换头也没用，直接换 URL
+        continue urlLoop;
       }
-      text = await withTimeout(res.text(), timeoutMs);
-      usedBase = u;
-      break;
-    } catch (e) {
-      tried.push(String((e && e.message) || e));
-      if (isCertError(e)) result.certExpired = true;
-      let code = e && e.cause && e.cause.code;
-      if (!code && /^https:/i.test(u)) code = (String(e.message).match(/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/)) ? 'CERT_HAS_EXPIRED' : '';
-      if (code && !isCertError(e) && !/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(String(code))) {
-        result.error = String(code);
-      }
-      continue;
     }
   }
   if (text === null) {
@@ -1925,7 +1949,7 @@ export async function probePlayback(m3u8Url, opts = {}) {
     // 跟一层子列表
     try {
       const res = await withTimeout(
-        fetchImpl(parsed.segments[0], { headers, signal: AbortSignal.timeout(timeoutMs) }),
+        fetchImpl(parsed.segments[0], { headers: chosenHeaders, signal: AbortSignal.timeout(timeoutMs) }),
         timeoutMs
       );
       if (res.ok) {
@@ -1954,14 +1978,13 @@ export async function probePlayback(m3u8Url, opts = {}) {
   else { add(0); add(Math.floor(segs.length / 2)); add(segs.length - 1); }
   result.segTotal = picked.length;
 
-  // 分片请求头自适应：401/403/444 多是防盗链拿 Referer 做文章，而 FongMi/ExoPlayer
-  // 真正播放时默认不发 Referer。先花 1 字节 Range 探一下「去掉 Referer 是否就通」，
-  // 通就整轮换成无 Referer —— 否则三个分片会各自失败一次，还都被判死。
-  let reqHeaders = headers;
-  if (referer && picked.length) {
-    const st = await probeStatus(picked[0], headers, timeoutMs, fetchImpl);
+  // 分片请求头自适应：索引已经过一轮头选择，这里沿用；若分片仍被 401/403/444 拒，
+  // 再试一次去掉 Referer（FongMi/ExoPlayer 播放时默认不发 Referer）。
+  let reqHeaders = chosenHeaders;
+  if (reqHeaders.Referer && picked.length) {
+    const st = await probeStatus(picked[0], reqHeaders, timeoutMs, fetchImpl);
     if (REFERER_STRIP_STATUS.has(st)) {
-      const bare = { 'User-Agent': UA_OKHTTP };
+      const bare = { 'User-Agent': reqHeaders['User-Agent'] || UA_OKHTTP };
       const st2 = await probeStatus(picked[0], bare, timeoutMs, fetchImpl);
       if (st2 === 200 || st2 === 206) reqHeaders = bare;
     }
@@ -2344,7 +2367,11 @@ export function applyHardElimination(entries, opts = {}) {
     if (requirePlayable && !(Number(x.mbps) > 0)) return false;
     if (Number.isFinite(Number(x.mbps)) && Number(x.mbps) > 0 && Number(x.mbps) < minMbps) return false;
     if (Number(x.segTotal) > 0 && Number(x.segOk) === 0) return false;
-    if (requireHot && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
+    // coverage=0 只有在「至少有一次搜索真的问到了源站」时才可信。
+    // 搜索接口全挂时 coverage 也是 0，那是尺子坏了，不是站里没片——
+    // 字段缺失（老的调用方/测试）按可信处理，保持原行为。
+    const hotEvaluable = x.validSearches === undefined ? true : Number(x.validSearches) > 0;
+    if (requireHot && hotEvaluable && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
     return true;
   });
 }
@@ -3223,6 +3250,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
           e.leadScore = hs.leadScore;
           e.freshnessScore = hs.freshnessScore;
           e.hotHits = hs.hits;
+          e.validSearches = hs.validSearches;
         }
       }
       stats.deepProbed = probed.length;
@@ -3260,6 +3288,19 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         requirePlayable,
       });
       if (panDropped) logger.log(`      丢弃网盘/磁力 ${panDropped} 个（不进榜、不单列）`);
+      // 漏斗：可播 61 个只入榜 18 个时，必须能说出中间的差额花在哪
+      // （热片覆盖 0 / 搜索接口不可用 / 同域去重 / TTFB 超限），否则只能靠猜。
+      if (hotEnough) {
+        const verifiedList = entries.filter((x) => x && Number(x.mbps) > 0);
+        const noSearch = verifiedList.filter((x) => Number(x.validSearches) === 0).length;
+        const zeroCov = verifiedList.filter(
+          (x) => Number(x.validSearches) > 0 && Number(x.coverage) === 0
+        ).length;
+        logger.log(
+          `      热片覆盖：可播 ${verifiedList.length} 个里，搜不到任何热片 ${zeroCov} 个` +
+            (noSearch ? `，搜索接口不可用 ${noSearch} 个（不参与淘汰）` : '')
+        );
+      }
       stats.eliminated = entries.length - eliminated.length;
       // 「硬淘汰」里绝大多数是从没进过深探池的站（既没 mbps 也没 deepError），
       // 不拆出来会被读成「几千个站测速都不及格」。单列一个「未参与验证」的计数。

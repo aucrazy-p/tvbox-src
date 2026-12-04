@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback, parseM3u8 } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback, parseM3u8, scoreHotSearch } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -450,4 +450,62 @@ test('probePlayback：带 Referer 被 403 且去掉 Referer 仍 403 时，如实
   assert.equal(r.mbps, 0);
   assert.equal(r.errorKind, 'segment');
   assert.match(r.error, /403/);
+});
+
+test('probePlayback：索引带 Referer 被 403 时，去掉 Referer 能拿到索引并继续测速', async () => {
+  const m3u8 = '#EXTM3U\n#EXTINF:10,\nseg0.ts\n';
+  const impl = async (url, opts = {}) => {
+    const h = opts.headers || {};
+    if (h.Referer) return { ok: false, status: 403, text: async () => '' };
+    if (String(url).endsWith('.m3u8')) {
+      return { ok: true, status: 200, text: async () => m3u8 };
+    }
+    await new Promise((res) => setTimeout(res, 3));
+    return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('x'.repeat(4096)) };
+  };
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: impl,
+    referer: 'https://p.com/',
+  });
+  assert.equal(r.errorKind, '');
+  assert.equal(r.segOk, r.segTotal, '换头拿到索引后，分片也应跟着用同一组头');
+  assert.ok(r.mbps > 0, 'mbps=' + r.mbps);
+});
+
+test('scoreHotSearch：区分「搜索报错」与「搜到但没命中」', () => {
+  const rows = [
+    {
+      key: 'X',
+      searches: [
+        { title: 'a', hit: false, error: 'HTTP 403' },
+        { title: 'b', hit: false, error: 'HTTP 403' },
+      ],
+    },
+    {
+      key: 'Y',
+      searches: [
+        { title: 'a', hit: false, error: '' },
+        { title: 'b', hit: true, error: '' },
+      ],
+    },
+  ];
+  const m = scoreHotSearch(rows, { total: 2 });
+  assert.equal(m.get('X').validSearches, 0, '全报错 = 一次都没问到源站');
+  assert.equal(m.get('Y').validSearches, 2);
+  assert.equal(m.get('Y').coverage, 0.5);
+});
+
+test('applyHardElimination：搜索接口全挂时不拿 coverage=0 判死，问过源站没命中才淘汰', () => {
+  const base = { mbps: 2, segOk: 3, segTotal: 3 };
+  const keep = applyHardElimination([{ ...base, key: 'A', coverage: 0, validSearches: 0 }], {
+    requireHot: true,
+    requirePlayable: true,
+  });
+  assert.equal(keep.length, 1, '搜索全报错说明尺子坏了，不能据此淘汰能播的站');
+
+  const drop = applyHardElimination([{ ...base, key: 'B', coverage: 0, validSearches: 9 }], {
+    requireHot: true,
+    requirePlayable: true,
+  });
+  assert.equal(drop.length, 0, '问过源站且一部热片都没搜到，才该淘汰');
 });
