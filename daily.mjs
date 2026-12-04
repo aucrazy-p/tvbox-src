@@ -147,6 +147,9 @@ const UA_OKHTTP = 'okhttp/3.12.0';
 const UA_LADDER = [UA_OKHTTP, 'TVBox/1.0.0', 'Mozilla/5.0'];
 // 只有鉴权类拒绝才值得换 UA；5xx / 网络错误换 UA 纯属浪费时间。
 const UA_SWITCH_STATUS = new Set([401, 403, 406]);
+// 分片被这些状态拒绝时，值得去掉 Referer 再试一次：444 是 nginx 主动断连
+// （反爬/防盗链常用），401/403 是鉴权拒绝，三者都可能是 Referer 引起的。
+const REFERER_STRIP_STATUS = new Set([401, 403, 444]);
 
 const SOURCE_ROW_RE =
   /<label[^>]*>([^<]+)<\/label>[\s\S]{0,500}?<input[^>]*value="([^"]+)"[\s\S]{0,500}?data-status="(\d+)"[\s\S]{0,200}?data-speed="(\d+)"/g;
@@ -1858,6 +1861,9 @@ export async function probePlayback(m3u8Url, opts = {}) {
   const result = {
     ok: false, mbps: 0, indexTtfbMs: 0, firstSegTtfbMs: 0,
     segOk: 0, segTotal: 0, certExpired: false, level: 'fail', error: '',
+    // index=索引就没拿到（含 200 返回网页），segment=索引没问题但分片下不动。
+    // 两者要分开统计：前者是取流环节不可用，后者才是真的播不出来。
+    errorKind: '',
     resolution: null, height: undefined, resolutionSource: '',
   };
 
@@ -1894,6 +1900,16 @@ export async function probePlayback(m3u8Url, opts = {}) {
   }
   if (text === null) {
     result.error = result.error || tried.join('; ') || '索引拉取失败';
+    result.errorKind = 'index';
+    return result;
+  }
+
+  // 防盗链/WAF 常见手法：索引返回 200 但正文是 HTML 提示页。
+  // 不校验就往下走，会把 <html> 的每一行当成分片地址去拼 URL，请求全 404，
+  // 最终统计出来是「播不出来」，掩盖了真正的问题「根本没拿到 m3u8」。
+  if (!/#EXTM3U/i.test(text)) {
+    result.error = '索引不是 m3u8（返回了网页）';
+    result.errorKind = 'index';
     return result;
   }
 
@@ -1938,6 +1954,19 @@ export async function probePlayback(m3u8Url, opts = {}) {
   else { add(0); add(Math.floor(segs.length / 2)); add(segs.length - 1); }
   result.segTotal = picked.length;
 
+  // 分片请求头自适应：401/403/444 多是防盗链拿 Referer 做文章，而 FongMi/ExoPlayer
+  // 真正播放时默认不发 Referer。先花 1 字节 Range 探一下「去掉 Referer 是否就通」，
+  // 通就整轮换成无 Referer —— 否则三个分片会各自失败一次，还都被判死。
+  let reqHeaders = headers;
+  if (referer && picked.length) {
+    const st = await probeStatus(picked[0], headers, timeoutMs, fetchImpl);
+    if (REFERER_STRIP_STATUS.has(st)) {
+      const bare = { 'User-Agent': UA_OKHTTP };
+      const st2 = await probeStatus(picked[0], bare, timeoutMs, fetchImpl);
+      if (st2 === 200 || st2 === 206) reqHeaders = bare;
+    }
+  }
+
   const measures = [];
   let firstTtfb = 0;
   // 分片失败的具体原因：HTTP 403（防盗链）、超时、空响应 处置方式完全不同，
@@ -1951,7 +1980,7 @@ export async function probePlayback(m3u8Url, opts = {}) {
     const keep = idx === 0 ? [] : null;
     try {
       const res = await withTimeout(
-        fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) }),
+        fetchImpl(url, { headers: reqHeaders, signal: AbortSignal.timeout(timeoutMs) }),
         timeoutMs
       );
       if (!res.ok) {
@@ -2023,6 +2052,7 @@ export async function probePlayback(m3u8Url, opts = {}) {
     const uniq = [...new Set(segFails)].slice(0, 2);
     if (uniq.length) result.segFails = uniq;
     result.error = uniq.length ? `分片失败(${uniq.join('/')})` : '所有分片均下载失败';
+    result.errorKind = 'segment';
     return result;
   }
   const totalBytes = measures.reduce((a, m) => a + m.bytes, 0);
@@ -2093,6 +2123,25 @@ function segFailLabel(err) {
   if (/CERT_|SELF_SIGNED|UNABLE_TO_GET_ISSUER/i.test(all)) return '证书错误';
   if (code) return code;
   return '网络错误';
+}
+
+/**
+ * 只取状态码的轻量探测：请求 1 字节，不下载不计时。
+ * 用来判断「换个请求头能不能通」，避免为了试错把整个分片拉下来。
+ */
+async function probeStatus(url, headers, timeoutMs, fetchImpl) {
+  try {
+    const res = await withTimeout(
+      fetchImpl(url, {
+        headers: { ...headers, Range: 'bytes=0-0' },
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+      timeoutMs
+    );
+    return Number((res && res.status) || 0);
+  } catch {
+    return 0;
+  }
 }
 
 /** 给不理会 AbortSignal 的 Promise 也加一道超时，避免注入实现时永久悬挂 */
@@ -2469,7 +2518,7 @@ export function renderReport(entries, stats = {}) {
     lines.push('');
     for (const [k, v] of stats.deepFail.slice(0, 8)) lines.push(`- ${k}：${v} 个`);
     lines.push('');
-    lines.push('取流失败=接口给不出可直接播放的 m3u8（播放页/网页地址/无占位）；播不出来=拿到了 m3u8 但分片下不动（防盗链/超时/源站慢）。两者在 FongMi 里都放不了。');
+    lines.push('取流失败=接口给不出可直接播放的 m3u8（播放页/网页地址/无占位）；索引不可用=拿到了地址但索引拉不到、或返回的不是 m3u8（多为防盗链挡了索引）；播不出来=索引正常但分片下不动（防盗链/超时/源站慢）。三类在 FongMi 里都放不了。');
   }
 
   if (Array.isArray(stats.blockedHosts) && stats.blockedHosts.length) {
@@ -3065,7 +3114,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
           e.deepError = '取流异常';
           addReason(e.deepError);
         }
-        if (m3u8) fetchOk++;
+        if (m3u8) {
+          fetchOk++;
+          e.m3u8Url = m3u8; // 失败明细要靠它复现，只有汇总原因定位不到具体哪个站
+        }
         if (m3u8) {
           try {
             const pb = await doPlayback(m3u8, {
@@ -3092,9 +3144,14 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             siteOk = pb.ok === true;
             if (!(pb.mbps > 0)) {
               e.deepError = pb.error || '测不到吞吐';
-              // 细分到具体原因：HTTP 403 是防盗链（换 Referer/UA 可能救），
-              // 超时是线路慢，两者处置完全不同，不能笼统算一类。
-              addReason(`播不出来：${String(e.deepError).slice(0, 22)}`);
+              e.playErrorKind = pb.errorKind || 'segment';
+              // 索引拿不到和分片下不动是两回事：前者是取流环节不可用（含「200 但返回网页」），
+              // 混进「播不出来」会让人误判成源站限速/防盗链，白改错地方。
+              addReason(
+                e.playErrorKind === 'index'
+                  ? `索引不可用：${String(e.deepError).slice(0, 22)}`
+                  : `播不出来：${String(e.deepError).slice(0, 22)}`
+              );
             } else if (!pb.ok) {
               // 有吞吐但没达标：分片没下全 or 吞吐低于门槛，分开记才能解释「可测-达标」的差额
               addReason(Number(pb.segOk) < Number(pb.segTotal) ? '分片不全' : '吞吐不足');
@@ -3288,6 +3345,26 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     writeFileSync(join(runDir, 'config.json'), JSON.stringify(config, null, 2));
     writeFileSync(join(runDir, 'report.md'), report);
     writeFileSync(join(runDir, 'sources.txt'), sourcesTxt);
+
+    // 播放失败明细：汇总原因只说「HTTP 444 有 13 个」，说不出是哪 13 个、在哪个 CDN 上。
+    // 落到文件里，下一轮可以直接复制 URL 用 curl 复现，不用再猜。
+    const playFails = entries
+      .filter((x) => x && x.m3u8Url && !(Number(x.mbps) > 0))
+      .map((x) => {
+        let host = '';
+        try {
+          host = new URL(x.m3u8Url).host;
+        } catch {
+          host = '';
+        }
+        return [x.key || '', host, (x.playErrorKind || 'segment'), String(x.deepError || '').slice(0, 80)].join('\t');
+      });
+    if (playFails.length) {
+      writeFileSync(
+        join(runDir, 'play-fails.txt'),
+        ['# key\thost\tkind\terror', ...playFails].join('\n') + '\n'
+      );
+    }
 
     // LunaTV 订阅导出：只含通过探测的 CMS 站（spec new-feeds §L6）
     const lunaExport = toLunaApiSite(main);

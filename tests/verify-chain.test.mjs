@@ -393,3 +393,61 @@ test('parseM3u8：第一个码流自带 RESOLUTION 时正常取到', () => {
   const p = parseM3u8(text, 'https://p.com/a/master.m3u8');
   assert.deepEqual(p.resolution, { width: 1280, height: 720 });
 });
+
+test('probePlayback：索引返回网页时判为索引问题，不再拿 HTML 行去请求假分片', async () => {
+  const calls = [];
+  const impl = async (url) => {
+    calls.push(url);
+    return { ok: true, status: 200, text: async () => '<html><body>403 Forbidden</body></html>' };
+  };
+  const r = await probePlayback('https://p.com/a/index.m3u8', { fetchImpl: impl });
+  assert.equal(r.mbps, 0);
+  assert.equal(r.errorKind, 'index');
+  assert.match(r.error, /不是 m3u8/);
+  assert.equal(calls.length, 1, '索引不合格就停，不该再请求分片');
+});
+
+test('probePlayback：索引 404 归为索引问题，不算播不出来', async () => {
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => '' }),
+  });
+  assert.equal(r.mbps, 0);
+  assert.equal(r.errorKind, 'index');
+});
+
+test('probePlayback：带 Referer 被 403 时，去掉 Referer 重试后能正常测速', async () => {
+  const m3u8 = '#EXTM3U\n#EXTINF:10,\nseg0.ts\n#EXTINF:10,\nseg1.ts\n';
+  const impl = async (url, opts = {}) => {
+    const h = opts.headers || {};
+    if (String(url).endsWith('.m3u8')) {
+      return { ok: true, status: 200, text: async () => m3u8 };
+    }
+    // 带 Referer 一律 403（含 Range 探针），不带 Referer 才放行
+    if (h.Referer) return { ok: false, status: 403, text: async () => '' };
+    await new Promise((res) => setTimeout(res, 3)); // 让 cost > 0，否则会被判零耗时
+    return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('x'.repeat(4096)) };
+  };
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: impl,
+    referer: 'https://p.com/',
+  });
+  assert.equal(r.segOk, r.segTotal, '换头后分片应全部成功');
+  assert.ok(r.mbps > 0, '换头后应测出吞吐，实际 mbps=' + r.mbps);
+});
+
+test('probePlayback：带 Referer 被 403 且去掉 Referer 仍 403 时，如实报 403', async () => {
+  const m3u8 = '#EXTM3U\n#EXTINF:10,\nseg0.ts\n';
+  const impl = async (url) => {
+    if (String(url).endsWith('.m3u8')) {
+      return { ok: true, status: 200, text: async () => m3u8 };
+    }
+    return { ok: false, status: 403, text: async () => '' };
+  };
+  const r = await probePlayback('https://p.com/a/index.m3u8', {
+    fetchImpl: impl,
+    referer: 'https://p.com/',
+  });
+  assert.equal(r.mbps, 0);
+  assert.equal(r.errorKind, 'segment');
+  assert.match(r.error, /403/);
+});
