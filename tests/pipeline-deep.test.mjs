@@ -187,3 +187,48 @@ test('取流失败会记原因，报告里能看出为什么没上', async () =>
   assert.deepEqual(r.stats.deepFail[0], ['未取到 m3u8', 1]);
   assert.equal(r.stats.playFetched, 0);
 });
+
+test('早停按「预估入榜数」算：能播但热片零命中的站不计数，不会提前收工', async () => {
+  const sites = Array.from({ length: 3 }, (_, i) => ({
+    key: 'S' + i, name: '站' + i, type: 0, api: 'https://s' + i + '.com/api',
+  }));
+  const douban6 = { ok: true, subjects: Array.from({ length: 6 }, (_, i) => ({
+    title: '热剧' + i, episodes_info: '更新至' + (i + 2) + '集',
+  })) };
+  const rt = structuredClone(DEFAULTS);
+  rt.output.topN = 2;
+  rt.play.concurrency = 1;
+  const r = await runPipeline(rt, baseDeps({
+    fetchConfig: async () => ({ config: { sites }, via: 'raw' }),
+    fetchDoubanHot: async () => douban6,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'x', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
+    // 能播但一部热片都搜不到 -> coverage 0 -> 会被 requireHot 淘汰，不该算进早停
+    searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.eligible, 0, 'eligible 应为 0');
+  assert.equal(r.stats.deepStopped, '', '不应提前收工');
+  assert.equal(r.stats.deepProbed, 3, '三个站都要探完');
+});
+
+test('deepProbeN 显式配了上限就按上限截断，并记录未探数', async () => {
+  const sites = Array.from({ length: 5 }, (_, i) => ({
+    key: 'S' + i, name: '站' + i, type: 0, api: 'https://s' + i + '.com/api',
+  }));
+  const rt = structuredClone(DEFAULTS);
+  rt.output.topN = 2;
+  rt.play.concurrency = 1;
+  rt.play.deepProbeN = 3;
+  const r = await runPipeline(rt, baseDeps({
+    fetchConfig: async () => ({ config: { sites }, via: 'raw' }),
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'x', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-03 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.deepPool, 5);
+  assert.ok(r.stats.deepProbed <= 3, '不该超过上限，实际 ' + r.stats.deepProbed);
+  assert.ok(r.stats.deepSkipped >= 2, '未探数应 >= 2，实际 ' + r.stats.deepSkipped);
+});

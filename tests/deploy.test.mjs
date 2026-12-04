@@ -65,7 +65,7 @@ test('systemd service 用 oneshot + 超时，timer 有 Persistent', () => {
   const svc = read('deploy/tvbox.service');
   const timer = read('deploy/tvbox.timer');
   assert.match(svc, /Type=oneshot/);
-  // 深探池 88 站 + 站点并发 4，单次运行可能超过 15 分钟，超时放宽到 30 分钟
+  // 深探按 TTFB 往外探（预算 15 分钟）+ 站点并发 6 + 探测预算 6 分钟，超时放宽到 45 分钟
   assert.match(svc, /TimeoutStartSec=2700/);
   assert.match(timer, /Persistent=true/);
   assert.match(timer, /OnCalendar/);

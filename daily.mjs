@@ -2391,6 +2391,7 @@ export function renderReport(entries, stats = {}) {
       : stats.deepProbed],
     ['取到播放地址', stats.playFetched],
     ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
+    ['预估可入榜', stats.eligible],
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
     ['未凑满 topN 缺口', stats.shortfall || undefined],
@@ -2952,10 +2953,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       // 接口都快，按 TTFB 取前 N 会被它们占满，而它们永远产不出 m3u8。
       const pool = selectDeepPool(entries);
       const cfgN = Number(playCfg.deepProbeN || 0);
-      // deepProbeN 只有比榜单条数大时才是有意义的上限；比 topN 小只会让榜单填不满
-      const probeCap = cfgN > topN ? Math.min(cfgN, pool.length) : pool.length;
-      if (cfgN > 0 && cfgN <= topN) {
-        logger.warn(`      play.deepProbeN=${cfgN} 不大于 topN=${topN}，已忽略（按需探到够为止）`);
+      // 显式配置的上限一律生效（不静默改写用户设定），只在不合理时告警
+      const probeCap = cfgN > 0 ? Math.min(cfgN, pool.length) : pool.length;
+      if (cfgN > 0 && cfgN < topN) {
+        logger.warn(
+          `      play.deepProbeN=${cfgN} 小于 topN=${topN}，最多只能探出 ${cfgN} 个候选，榜单可能填不满（建议设 0）`
+        );
       }
       stats.deepPool = pool.length;
       logger.log(`      深探候选 ${pool.length} 个 CMS 直连（脚本站/网页站不参与取流）`);
@@ -2968,8 +2971,16 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       let ffprobeOff = false; // 一次 ENOENT 后，本轮不再逐站 spawn
       const failReasons = new Map();
       const addReason = (k) => failReasons.set(k, (failReasons.get(k) || 0) + 1);
+      // 早停要按「预估能入榜的站数」算，不能按「可播数」：入榜还要过热片覆盖、
+      // 同域去重、TTFB 门槛，只数可播会在达标 66 时停下，实际只发得出三四十个。
+      const needHot = hotList.length >= 5 && stats.hotSource === 'douban';
+      const maxTtfb = Number((runtime.output && runtime.output.maxTtfbMs) || 8000);
+      const eligibleDomains = new Set();
+      let eligible = 0;
       const probeSiteDeep = async (e) => {
         let m3u8 = '';
+        let siteOk = false;
+        let hitCount = 0;
         try {
           // 端点回退 + 多线路挑完整 m3u8 + ids 兜底
           const got = await doFetchPlayUrl(e.api, {
@@ -3012,9 +3023,13 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             }
             if (pb.mbps > 0) played++;
             if (pb.ok) playable++;
+            siteOk = pb.ok === true;
             if (!(pb.mbps > 0)) {
               e.deepError = pb.error || '测不到吞吐';
               addReason('播不出来');
+            } else if (!pb.ok) {
+              // 有吞吐但没达标：分片没下全 or 吞吐低于门槛，分开记才能解释「可测-达标」的差额
+              addReason(Number(pb.segOk) < Number(pb.segTotal) ? '分片不全' : '吞吐不足');
             }
           } catch {
             e.deepError = e.deepError || '播放测速异常';
@@ -3041,13 +3056,22 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             })
           );
           searchRows.push({ key: e.key, searches: searches.filter(Boolean) });
+          hitCount = searches.filter((s) => s && s.hit).length;
+        }
+        // 入榜预估：与 rankAndSelect/applyHardElimination 同口径（可播 + 热片命中 + TTFB + 同域唯一）
+        if (siteOk && (!needHot || hitCount > 0) && Number(e.ttfbMs) <= maxTtfb) {
+          const d = e.domain || '';
+          if (d && !eligibleDomains.has(d)) {
+            eligibleDomains.add(d);
+            eligible++;
+          }
         }
         probed.push(e);
       };
 
-      // 按 TTFB 顺序往外探，探够 topN 个达标站或时间预算用尽就收工
+      // 按 TTFB 顺序往外探，预估入榜数够了 topN 或时间预算用尽就收工
       const startedAt = Date.now();
-      const enough = () => playable >= topN;
+      const enough = () => eligible >= topN;
       const outOfTime = () => Date.now() - startedAt > deepBudgetMs;
       let cursor = 0;
       const workers = Array.from({ length: Math.min(siteConcurrency, Math.max(probeCap, 1)) }, () =>
@@ -3061,7 +3085,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         })()
       );
       await Promise.all(workers);
-      stats.deepStopped = enough() ? 'enough' : outOfTime() ? 'budget' : '';
+      // 只有「池子没探完就停」才算提前收工；全池探完时不该报提早停
+      const stoppedEarly = probed.length < probeCap;
+      stats.deepStopped = stoppedEarly && enough() ? 'enough' : stoppedEarly && outOfTime() ? 'budget' : '';
 
       const hotScores = doScoreHot(searchRows, { nowMs: Date.now(), total: Math.max(hotList.length, 1) });
       for (const e of probed) {
@@ -3079,15 +3105,16 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       stats.playMeasured = played;
       stats.playable = playable;
       stats.hdProbed = probed.filter((e) => Number(e.height) >= 720).length;
+      stats.eligible = eligible;
       stats.deepFail = [...failReasons].sort((a, b) => b[1] - a[1]);
       const stopNote =
         stats.deepStopped === 'enough'
-          ? `（已够 ${topN} 个达标，提前收工）`
+          ? `（预估入榜已够 ${topN}，提前收工）`
           : stats.deepStopped === 'budget'
             ? '（深探时间预算用尽）'
             : '';
       logger.log(
-        `      深度探测 ${probed.length}/${pool.length}，取到流 ${fetchOk}，播放可测 ${played}，达标 ${playable}，≥720p ${stats.hdProbed}${stopNote}`
+        `      深度探测 ${probed.length}/${pool.length}，取到流 ${fetchOk}，播放可测 ${played}，达标 ${playable}，预估入榜 ${eligible}，≥720p ${stats.hdProbed}${stopNote}`
       );
       if (stats.deepFail.length) {
         logger.log(
