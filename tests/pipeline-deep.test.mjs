@@ -53,7 +53,7 @@ test('吞吐低于门槛的站被硬淘汰，不入主榜', async () => {
     probePlayback: async () => ({ ok: false, mbps: 0.3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'fail', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
   }));
-  assert.equal(r.exitCode, 0);
+  assert.equal(r.exitCode, 1, '全部淘汰 → 主榜为空 → 按空榜保护退出 1');
   assert.ok(r.stats.eliminated >= 1, 'eliminated=' + r.stats.eliminated);
   assert.equal(r.stats.eliminatedUnprobed, 0, '深探过的站被淘汰，不算「未参与验证」');
 });
@@ -91,7 +91,7 @@ test('热片覆盖为 0 的站被淘汰（豆瓣可用且样本 >=5 部）', asy
     probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
     searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
   }));
-  assert.equal(r.exitCode, 0);
+  assert.equal(r.exitCode, 1, '热片覆盖 0 全淘汰 → 主榜为空 → 不发布');
   assert.equal(r.stats.selected, 0, '热片覆盖 0 应踢出主榜');
 });
 
@@ -206,7 +206,7 @@ test('取流失败会记原因，报告里能看出为什么没上', async () =>
     probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 0, firstSegTtfbMs: 0, level: 'fail' }),
     searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
   }));
-  assert.equal(r.exitCode, 0);
+  assert.equal(r.exitCode, 1, '取流全失败 → 主榜为空 → 不发布');
   assert.deepEqual(r.stats.deepFail[0], ['未取到 m3u8', 1]);
   assert.equal(r.stats.playFetched, 0);
 });
@@ -229,7 +229,7 @@ test('早停按「预估入榜数」算：能播但热片零命中的站不计�
     // 能播但一部热片都搜不到 -> coverage 0 -> 会被 requireHot 淘汰，不该算进早停
     searchOne: async (api, title) => ({ title, hit: false, time: '', ep: null, ongoing: true, error: '' }),
   }));
-  assert.equal(r.exitCode, 0);
+  assert.equal(r.exitCode, 1, '热片零命中全淘汰 → 主榜为空 → 不发布');
   assert.equal(r.stats.eligible, 0, 'eligible 应为 0');
   assert.equal(r.stats.deepStopped, '', '不应提前收工');
   assert.equal(r.stats.deepProbed, 3, '三个站都要探完');
@@ -254,4 +254,29 @@ test('deepProbeN 显式配了上限就按上限截断，并记录未探数', asy
   assert.equal(r.stats.deepPool, 5);
   assert.ok(r.stats.deepProbed <= 3, '不该超过上限，实际 ' + r.stats.deepProbed);
   assert.ok(r.stats.deepSkipped >= 2, '未探数应 >= 2，实际 ' + r.stats.deepSkipped);
+});
+
+test('淘汰函数返回克隆对象时，eliminatedUnprobed 按 key 统计不会误判', async () => {
+  const rt = structuredClone(DEFAULTS);
+  rt.play.requirePlayable = false;
+  const r = await runPipeline(rt, baseDeps({
+    fetchConfig: async () => ({
+      config: {
+        spider: 'https://s1.com/spider.jar',
+        sites: [
+          { key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' },
+          { key: 'B', name: 'B站', type: 3, api: 'https://b.com/site.js' },
+        ],
+      },
+      via: 'raw',
+    }),
+    // 全部存活，但返回克隆对象：若用对象引用判断存活，会全判成「已淘汰」
+    applyHardElimination: (xs) => xs.map((x) => ({ ...x })),
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.eliminatedUnprobed, 0, '存活但未验证的站不该算进「已淘汰且未验证」');
 });

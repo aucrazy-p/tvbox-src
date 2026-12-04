@@ -1663,15 +1663,24 @@ export async function fetchPlayUrl(api, opts = {}) {
   const fetchList = async (url) => {
     if (remaining() <= 0) return { list: null, reachable: false };
     const t = budgetTimeout();
+    let res;
     try {
-      const { res, reached } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: t });
-      if (!res) return { list: null, reachable: reached === true };
-      if (!res.ok) return { list: null, reachable: true };
+      const r = await fetchWithUaLadder(url, fetchImpl, { timeoutMs: t });
+      res = r.res;
+      // 只有「域名层就没通」才值得短路剩余端点（同域名必然一样不通）
+      if (!res) return { list: null, reachable: r.reached === true };
+    } catch {
+      return { list: null, reachable: false };
+    }
+    if (!res.ok) return { list: null, reachable: true };
+    // 正文异常（HTML 错误页 / WAF 拦截 / 读取超时）只说明这个端点不给 JSON，
+    // 同域名的 ac=detail 或根地址仍可能正常 —— 不能当「接口不可达」直接放弃。
+    try {
       const body = await withTimeout(res.text(), t);
       const j = JSON.parse(body);
       return { list: Array.isArray(j && j.list) ? j.list : null, reachable: true };
     } catch {
-      return { list: null, reachable: false };
+      return { list: null, reachable: true };
     }
   };
 
@@ -1724,13 +1733,17 @@ export function parseM3u8(text, baseUrl) {
   let isMaster = false;
   let expectUri = false;
   let resolution = null;
+  let firstStreamInfSeen = false;
   for (const line of lines) {
     if (!line) continue;
     if (line.startsWith('#')) {
       if (/^#EXT-X-STREAM-INF/i.test(line)) {
         isMaster = true;
-        // 只认第一个 STREAM-INF 的分辨率，与「首个子列表即播放目标」保持一致
-        if (!resolution) {
+        // 只认第一个 STREAM-INF 的分辨率，与「首个子列表即播放目标」保持一致。
+        // 第一个码流没写 RESOLUTION 就交给 ffprobe，绝不能拿后面码流的清晰度顶上
+        // ——否则低码流会被标成 1080p，白拿 28% 的清晰度系数。
+        if (!firstStreamInfSeen) {
+          firstStreamInfSeen = true;
           const m = line.match(/RESOLUTION=(\d+)x(\d+)/i);
           if (m) resolution = { width: Number(m[1]), height: Number(m[2]) };
         }
@@ -3193,9 +3206,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       stats.eliminated = entries.length - eliminated.length;
       // 「硬淘汰」里绝大多数是从没进过深探池的站（既没 mbps 也没 deepError），
       // 不拆出来会被读成「几千个站测速都不及格」。单列一个「未参与验证」的计数。
-      const keptRefs = new Set(eliminated);
+      // 按稳定 key 判断存活，不用对象引用：applyHardElimination 是可注入点，
+      // 万一实现返回克隆对象，引用比较会把「存活」全判成「被淘汰」。
+      const keptKeys = new Set(eliminated.filter(Boolean).map((x) => x.key));
       stats.eliminatedUnprobed = entries.filter(
-        (x) => x && !keptRefs.has(x) && !(Number(x.mbps) > 0) && !x.deepError
+        (x) => x && !keptKeys.has(x.key) && !(Number(x.mbps) > 0) && !x.deepError
       ).length;
       for (const e of eliminated) {
         e.score = doFinalScore(e);
@@ -3254,7 +3269,18 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
 
     if (dryRun) {
       logger.log('      --dry-run：不写产物、不发布');
+      if (!main.length) {
+        logger.error('      主榜为空：本轮即使真跑也不会发布（线上 config.json 保持不变）');
+        return { exitCode: 1, runDir: '', error: '主榜为空', stats };
+      }
       return { exitCode: 0, runDir: '', stats };
+    }
+
+    // 空榜保护：宁可不发，也不能用「只有豆瓣首页」的配置覆盖线上正常的一批站。
+    // 一次网络抖动打空播放验证就会走到这里，而覆盖是不可逆的。
+    if (!main.length) {
+      logger.error('      主榜为空：本轮不写产物、不发布，线上 config.json 保持不变');
+      return { exitCode: 1, runDir: '', error: '主榜为空，已中止发布', stats };
     }
 
     const runDir = join(outDir, runStamp());

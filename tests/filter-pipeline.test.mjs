@@ -41,6 +41,9 @@ test('blockedHosts 在测速前过滤，被屏蔽站不进 targets', async () =>
   let seen = [];
   const r = await runPipeline(rt, deps({
     probeAll: (items) => { seen = items.map((x) => x.url); return deps().probeAll(items); },
+    // 播放桩给成功值：本用例只验证 blockedHosts 过滤，不该被「主榜为空」保护影响
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'x', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
   }));
   assert.equal(r.exitCode, 0);
   assert.ok(!seen.some((u) => u.includes('blocked.com')), JSON.stringify(seen));
@@ -101,6 +104,9 @@ test('ext 拉取与 jar 检测都过 blockedHosts（2026-12-02 7moor 事件加�
       return new Map(urls.map((u) => [u, true]));
     },
     resolveCspOrigins, // 用真实现，验证 fetchJson 守卫
+    // 播放桩给成功值：本用例只验证 evil.com 不被拉取，不该被「主榜为空」保护影响
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: 'x', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good' }),
   }));
   assert.equal(r.exitCode, 0);
   assert.ok(

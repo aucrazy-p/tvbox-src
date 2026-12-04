@@ -142,3 +142,15 @@ test('本机发布失败时 exit 1', async () => {
   );
   assert.equal(r.exitCode, 1);
 });
+
+test('主榜为空时不写产物、不发布（避免用空配置覆盖线上）', async () => {
+  let published = false;
+  const r = await runPipeline(structuredClone(DEFAULTS), makeDeps({
+    probePlayback: async () => ({ ok: false, mbps: 0, segOk: 0, segTotal: 3, firstSegTtfbMs: 0, level: 'fail', error: '分片失败(HTTP 403)' }),
+    publish: async () => { published = true; return { ok: true }; },
+    outDir: mkdtempSync(join(tmpdir(), 'tv-empty-')),
+  }));
+  assert.equal(r.exitCode, 1);
+  assert.equal(published, false, '主榜为空时绝不能发布');
+  assert.match(r.error, /主榜为空/);
+});

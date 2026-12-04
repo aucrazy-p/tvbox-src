@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback, parseM3u8 } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -342,4 +342,54 @@ test('probePlayback 分片超时时错误信息标明超时', async () => {
 test('siteReferer 取站点根，丢掉接口路径与查询串', () => {
   assert.equal(siteReferer('https://a.com/api.php/provide/vod/?ac=list'), 'https://a.com/');
   assert.equal(siteReferer('not-a-url'), 'not-a-url');
+});
+
+test('fetchPlayUrl：videolist 返回 HTML 时仍回退到 detail，不误判接口不可达', async () => {
+  const api = 'https://h.com/api.php/provide/vod';
+  const calls = [];
+  const impl = async (url) => {
+    calls.push(url);
+    if (url.includes('ac=videolist')) {
+      return { ok: true, status: 200, text: async () => '<html>WAF</html>' };
+    }
+    if (url.includes('ac=detail&pg=1')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(detailBody([
+            { vod_id: 9, vod_name: '片C', vod_play_url: '第01集$https://p.com/c/1000.m3u8' },
+          ])),
+      };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+  const r = await fetchPlayUrl(api, { fetchImpl: impl });
+  assert.equal(r.ok, true, 'detail 端点应能救回，而不是报接口不可达');
+  assert.equal(r.m3u8, 'https://p.com/c/1000.m3u8');
+  assert.ok(calls.some((u) => u.includes('ac=detail')), '必须继续尝试 detail 端点');
+});
+
+test('parseM3u8：第一个码流没写 RESOLUTION 时不拿后面码流的清晰度顶上', () => {
+  const text = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=800000',
+    'low/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080',
+    'high/index.m3u8',
+  ].join('\n');
+  const p = parseM3u8(text, 'https://p.com/a/master.m3u8');
+  assert.equal(p.isMaster, true);
+  assert.equal(p.resolution, null, '第一个码流没标分辨率，就该交给 ffprobe，而不是标 1080p');
+  assert.equal(p.segments[0], 'https://p.com/a/low/index.m3u8');
+});
+
+test('parseM3u8：第一个码流自带 RESOLUTION 时正常取到', () => {
+  const text = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720',
+    'hd/index.m3u8',
+  ].join('\n');
+  const p = parseM3u8(text, 'https://p.com/a/master.m3u8');
+  assert.deepEqual(p.resolution, { width: 1280, height: 720 });
 });
