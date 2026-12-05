@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback, parseM3u8, scoreHotSearch } from '../daily.mjs';
+import { fetchPlayUrl, derivePlayTotalMs, applyHardElimination, computeFinalScore, rankAndSelect, selectDeepPool, siteReferer, probePlayback, parseM3u8, scoreHotSearch, explainEligibleFunnel } from '../daily.mjs';
 
 /** 造一个只认 JSON 的假 fetch，按 url 返回预设 body，并记录调用顺序 */
 function mockFetch(routes) {
@@ -524,4 +524,32 @@ test('applyHardElimination：搜索有片单但没命中热片时不淘汰', () 
   const base = { mbps: 2, segOk: 3, segTotal: 3, coverage: 0, validSearches: 9 };
   assert.equal(applyHardElimination([{ ...base, key: 'A' }], { requireHot: true }).length, 0);
   assert.equal(applyHardElimination([{ ...base, key: 'B', contentAlive: true }], { requireHot: true }).length, 1);
+});
+
+test('explainEligibleFunnel：达标站按热片/TTFB/同域逐关拆解', () => {
+  const probed = [
+    { playOk: true, hitCount: 1, ttfbMs: 200, domain: 'a.com' },
+    { playOk: true, hitCount: 1, ttfbMs: 300, domain: 'a.com' },
+    { playOk: true, hitCount: 0, ttfbMs: 100, domain: 'b.com' },
+    { playOk: true, hitCount: 2, ttfbMs: 9000, domain: 'c.com' },
+    { playOk: false, hitCount: 1, ttfbMs: 100, domain: 'd.com' },
+  ];
+  const r = explainEligibleFunnel(probed, { needHot: true, maxTtfb: 8000 });
+  assert.deepEqual(r, {
+    playable: 4, hotDropped: 1, ttfbDropped: 1, dupDropped: 1,
+    eligible: 1, uniqueDomains: 1,
+  });
+});
+
+test('explainEligibleFunnel：contentAlive 与热片规则关闭两种例外', () => {
+  const probed = [
+    { playOk: true, hitCount: 0, contentAlive: true, ttfbMs: 100, domain: 'a.com' },
+    { playOk: true, hitCount: 0, ttfbMs: 200, domain: 'b.com' },
+  ];
+  const on = explainEligibleFunnel(probed, { needHot: true, maxTtfb: 8000 });
+  assert.equal(on.hotDropped, 1, '内容活着的不算热片淘汰');
+  assert.equal(on.eligible, 1, 'contentAlive 的站入榜，另一个仍按覆盖 0 淘汰');
+  const off = explainEligibleFunnel(probed, { needHot: false, maxTtfb: 8000 });
+  assert.equal(off.hotDropped, 0, '热片规则关掉时一律不淘汰');
+  assert.equal(off.eligible, 2);
 });

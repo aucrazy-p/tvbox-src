@@ -2406,6 +2406,42 @@ export function applyHardElimination(entries, opts = {}) {
 }
 
 /**
+ * 拆解「达标 → 预估入榜」的漏斗，定位达标站到底死在哪一关。
+ * 口径必须与 probeSiteDeep 里的 eligible 判定一致：达标 + 热片 + TTFB + 同域唯一。
+ * 按 probed 顺序遍历，和 eligibleDomains「先到先得」的占位顺序一致。
+ *
+ * @param {object[]} probed
+ * @param {{needHot?: boolean, maxTtfb?: number}} [opts]
+ * @returns {{playable:number, hotDropped:number, ttfbDropped:number, dupDropped:number, eligible:number, uniqueDomains:number}}
+ */
+export function explainEligibleFunnel(probed, opts = {}) {
+  const { needHot = false, maxTtfb = 8000 } = opts;
+  const domains = new Set();
+  const r = {
+    playable: 0, hotDropped: 0, ttfbDropped: 0, dupDropped: 0,
+    eligible: 0, uniqueDomains: 0,
+  };
+  for (const e of probed || []) {
+    if (!e || e.playOk !== true) continue;
+    r.playable++;
+    if (needHot && !(Number(e.hitCount) > 0) && e.contentAlive !== true) {
+      r.hotDropped++; continue;
+    }
+    if (!(Number(e.ttfbMs) <= maxTtfb)) {
+      r.ttfbDropped++; continue;
+    }
+    const d = e.domain || '';
+    if (!d || domains.has(d)) {
+      r.dupDropped++; continue;
+    }
+    domains.add(d);
+    r.eligible++;
+  }
+  r.uniqueDomains = domains.size;
+  return r;
+}
+
+/**
  * 域名归并 + 分档排序 + Top N。
  *
  * 分两档：存活且在阈值内按 TTFB 升序 → 失败的不剔除只降级排尾并标注。
@@ -2555,6 +2591,9 @@ export function renderReport(entries, stats = {}) {
     ['取到播放地址', stats.playFetched],
     ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
     ['预估可入榜', stats.eligible],
+    ['达标拆解（热片/TTFB/同域）', stats.eligibleFunnel
+      ? `${stats.eligibleFunnel.hotDropped} / ${stats.eligibleFunnel.ttfbDropped} / ${stats.eligibleFunnel.dupDropped}（独立域名 ${stats.eligibleFunnel.uniqueDomains}）`
+      : undefined],
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
     ['未凑满 topN 缺口', stats.shortfall || undefined],
@@ -3208,6 +3247,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             if (pb.mbps > 0) played++;
             if (pb.ok) playable++;
             siteOk = pb.ok === true;
+            // 漏斗诊断用：与 eligible 判定共用同一份事实，避免另写一套口径导致数字对不上
+            e.playOk = siteOk;
             if (!(pb.mbps > 0)) {
               e.deepError = pb.error || '测不到吞吐';
               e.playErrorKind = pb.errorKind || 'segment';
@@ -3268,6 +3309,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             }));
           }
         }
+        // 漏斗诊断用：hitCount 是本地变量，出作用域后拿不到，落到 e 上供拆解函数复用
+        e.hitCount = hitCount;
         // 入榜预估：故意比 applyHardElimination 的「mbps>0」更严（要求 pb.ok 达标），
         // 宁可多探几个也不会少发；同域只算一个，与 rankAndSelect 的去重口径一致。
         if (siteOk && (!needHot || hitCount > 0 || e.contentAlive === true) && Number(e.ttfbMs) <= maxTtfb) {
@@ -3327,6 +3370,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
             : '';
       logger.log(
         `      深度探测 ${probed.length}/${pool.length}，取到流 ${fetchOk}，播放可测 ${played}，达标 ${playable}，预估入榜 ${eligible}，≥720p ${stats.hdProbed}${stopNote}`
+      );
+      // 达标到入榜差几十个时必须能一眼看出死在哪关，否则每轮都在猜「是不是同域去重」
+      const funnel = explainEligibleFunnel(probed, { needHot, maxTtfb });
+      stats.eligibleFunnel = funnel;
+      logger.log(
+        `      达标拆解 ${funnel.playable} 个：热片不匹配 ${funnel.hotDropped}，TTFB 超标 ${funnel.ttfbDropped}，同域重复 ${funnel.dupDropped}，独立域名 ${funnel.uniqueDomains} → 入榜 ${funnel.eligible}`
       );
       if (stats.deepFail.length) {
         logger.log(

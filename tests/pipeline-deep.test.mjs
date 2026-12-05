@@ -340,3 +340,16 @@ test('种子源标记必须从 fetchSourceList 透传到深探池（configs.push
   assert.equal(r.exitCode, 0);
   assert.equal(r.stats.seedPool, 1, 'seedPool 应为 1——上一轮 configs.push 丢了 seeded 导致线上恒为 0');
 });
+
+test('漏斗拆解数与 eligible 同口径：线上日志能直接看到达标站死在哪关', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.ok(r.stats.eligibleFunnel, '必须产出漏斗拆解');
+  assert.equal(r.stats.eligibleFunnel.eligible, r.stats.eligible, '拆解的入榜数必须与早停口径一致');
+  assert.equal(r.stats.eligibleFunnel.playable, r.stats.playable, '拆解的达标数必须与达标计数一致');
+});
