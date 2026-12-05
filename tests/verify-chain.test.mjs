@@ -509,3 +509,19 @@ test('applyHardElimination：搜索接口全挂时不拿 coverage=0 判死，问
   });
   assert.equal(drop.length, 0, '问过源站且一部热片都没搜到，才该淘汰');
 });
+
+test('selectDeepPool：种子源优先于自动挖掘站，即使 TTFB 更慢', () => {
+  const pool = selectDeepPool([
+    { key: 'dug-fast', ok: true, kind: 'cms', api: 'https://dug.example/api.php', ttfbMs: 30 },
+    { key: 'seed-slow', ok: true, kind: 'cms', api: 'https://seed.example/api.php', ttfbMs: 3000, seeded: true },
+    { key: 'seed-fast', ok: true, kind: 'cms', api: 'https://seed2.example/api.php', ttfbMs: 500, seeded: true },
+    { key: 'dug-slow', ok: true, kind: 'cms', api: 'https://dug2.example/api.php', ttfbMs: 800 },
+  ]);
+  assert.deepEqual(pool.map((x) => x.key), ['seed-fast', 'seed-slow', 'dug-fast', 'dug-slow']);
+});
+
+test('applyHardElimination：搜索有片单但没命中热片时不淘汰', () => {
+  const base = { mbps: 2, segOk: 3, segTotal: 3, coverage: 0, validSearches: 9 };
+  assert.equal(applyHardElimination([{ ...base, key: 'A' }], { requireHot: true }).length, 0);
+  assert.equal(applyHardElimination([{ ...base, key: 'B', contentAlive: true }], { requireHot: true }).length, 1);
+});

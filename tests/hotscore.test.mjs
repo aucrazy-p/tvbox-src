@@ -91,3 +91,20 @@ test('scoreHotSearch 全未命中时 coverage=0 且各分为 0', () => {
   assert.equal(s.coverage, 0);
   assert.equal(s.leadScore, 0);
 });
+
+test('searchOne 区分「答了且有片单」与「空列表」，供 playable-fallback 判定', async () => {
+  const withList = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ list: [{ vod_name: '别的剧' }] }) });
+  const r1 = await searchOne('https://x.com/api/', '古乐风华录', { fetchImpl: withList });
+  assert.equal(r1.hit, false);
+  assert.equal(r1.error, '');
+  assert.equal(r1.hasResults, true, '有片单但没这部热片，说明站点内容活着');
+
+  const empty = async () => ({ ok: true, status: 200, text: async () => '{"list":[]}' });
+  const r2 = await searchOne('https://x.com/api/', '古乐风华录', { fetchImpl: empty });
+  assert.equal(r2.hasResults, false, '空列表要留着给短词兜底');
+
+  const broken = async () => ({ ok: false, status: 500, text: async () => '' });
+  const r3 = await searchOne('https://x.com/api/', '古乐风华录', { fetchImpl: broken });
+  assert.equal(r3.hasResults, false);
+  assert.match(r3.error, /HTTP 500/);
+});

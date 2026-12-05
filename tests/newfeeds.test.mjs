@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULTS, fetchSourceList, lunaToConfig, parseZhuijuResources, expandWarehouse, toLunaApiSite } from '../daily.mjs';
+import { DEFAULTS, fetchSourceList, lunaToConfig, parseZhuijuResources, expandWarehouse, toLunaApiSite, collectSites } from '../daily.mjs';
 
 // ───────────────────────── fixtures ─────────────────────────
 
@@ -192,7 +192,10 @@ test('toLunaApiSite 空输入返回空 api_site', () => {
 test('DEFAULTS 带 luna/zhuiju 默认配置', () => {
   assert.equal(DEFAULTS.source.luna.enabled, true);
   assert.equal(DEFAULTS.source.luna.includeAdult, false);
-  assert.match(DEFAULTS.source.luna.url, /hafrey1\/LunaTV-config/);
+  assert.ok(Array.isArray(DEFAULTS.source.luna.url), 'luna 默认是多源数组');
+  assert.ok(DEFAULTS.source.luna.url.some((u) => /hafrey1\/LunaTV-config/.test(u)));
+  assert.ok(DEFAULTS.source.luna.url.some((u) => /moontv-aggr-config\/main\/full\.json/.test(u)));
+  assert.ok(DEFAULTS.source.luna.url.some((u) => /moontv-aggr-config\/main\/lite\.json/.test(u)));
   assert.equal(DEFAULTS.source.zhuiju.enabled, true);
   assert.match(DEFAULTS.source.zhuiju.url, /awesome-zhuiju-free/);
 });
@@ -203,7 +206,7 @@ test('fetchSourceList 追加 LunaTV 内联配置与 zhuiju 源', async () => {
     ['awesome-zhuiju-free', () => jsonResponse(ZHUIJU)],
   ]);
   const list = await fetchSourceList({ source: { listUrl: 'https://juwan.example/jsonlist' } }, f);
-  const luna = list.find((x) => x.name === 'LunaTV');
+  const luna = list.find((x) => typeof x.name === 'string' && x.name.startsWith('LunaTV/'));
   assert.ok(luna, '应有 LunaTV 条目');
   assert.equal(luna.config.sites.length, 1);
   assert.ok(list.some((x) => x.url === 'http://www.饭太硬.net/tv'), '应有 zhuiju 单仓');
@@ -228,7 +231,7 @@ test('luna feed 挂了不影响其余源列表', async () => {
     ['awesome-zhuiju-free', () => jsonResponse(ZHUIJU)],
   ]);
   const list = await fetchSourceList({ source: { listUrl: 'https://juwan.example/jsonlist' } }, f);
-  assert.ok(!list.some((x) => x.name === 'LunaTV'));
+  assert.ok(!list.some((x) => typeof x.name === 'string' && x.name.startsWith('LunaTV/')));
   assert.ok(list.some((x) => x.url === 'http://www.饭太硬.net/tv'));
 });
 
@@ -241,5 +244,47 @@ test('luna.enabled=false 关闭 feed', async () => {
     { source: { listUrl: 'https://juwan.example/jsonlist', luna: { enabled: false } } },
     f
   );
-  assert.ok(!list.some((x) => x.name === 'LunaTV'));
+  assert.ok(!list.some((x) => typeof x.name === 'string' && x.name.startsWith('LunaTV/')));
+});
+
+test('luna.url 多源数组：全部并发进池，单份挂掉不影响其余，且打 seeded 标记', async () => {
+  const f = stubFetch([
+    ['hafrey1/LunaTV-config', () => jsonResponse(LUNA)],
+    ['moontv-aggr-config/main/full.json', () => jsonResponse({ api_site: {
+      'full.example': { name: '🎬Full源', api: 'https://full.example/api.php/provide/vod' },
+    } })],
+    ['moontv-aggr-config/main/lite.json', () => ({ ok: false, status: 500, text: async () => '' })],
+    ['awesome-zhuiju-free', () => jsonResponse(ZHUIJU)],
+  ]);
+  const list = await fetchSourceList({ source: { listUrl: 'https://juwan.example/jsonlist' } }, f);
+  const seeded = list.filter((x) => x.seeded === true);
+  assert.equal(seeded.length, 2, '三份源挂一份，剩两份应照常进池');
+  assert.ok(seeded.every((x) => x.name.startsWith('LunaTV/')));
+  assert.ok(seeded.some((x) => x.url.includes('full.json')));
+  assert.ok(!seeded.some((x) => x.url.includes('lite.json')));
+});
+
+test('老配置 luna.url 为单个字符串时仍可用', async () => {
+  const f = stubFetch([
+    ['hafrey1/LunaTV-config', () => jsonResponse(LUNA)],
+    ['awesome-zhuiju-free', () => jsonResponse(ZHUIJU)],
+  ]);
+  const list = await fetchSourceList({
+    source: {
+      listUrl: 'https://juwan.example/jsonlist',
+      luna: { url: 'https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json' },
+    },
+  }, f);
+  assert.equal(list.filter((x) => x.seeded === true).length, 1);
+});
+
+test('collectSites 把 seeded 标记写到站点', () => {
+  const { sites } = collectSites([{
+    url: 'https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/full.json',
+    name: 'LunaTV/agg-full',
+    seeded: true,
+    config: { sites: [{ key: 'seed', api: 'https://seed.example/api.php/provide/vod' }] },
+  }]);
+  assert.equal(sites[0].seeded, true);
+  assert.equal(sites[0].sourceName, 'LunaTV/agg-full');
 });

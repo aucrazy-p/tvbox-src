@@ -24,10 +24,15 @@ export const DEFAULTS = {
       { name: '老刘备', url: 'https://raw.liucn.cc/box/m.json' },
       { name: '饭太硬', url: 'http://www.xn--sss604efuw.net/tv' },
     ],
-    // LunaTV-config：69 个标准 CMS 采集 API，剔除🔞后直接进探测管线（spec N1）
+    // 白名单种子源：多仓共识 + 搜索校验过的 CMS API，深探时优先于自动挖掘站。
+    // 数组 = 同时吃多份；老配置里的单个字符串仍然兼容。
     luna: {
       enabled: true,
-      url: 'https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json',
+      url: [
+        'https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json',
+        'https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/full.json',
+        'https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/lite.json',
+      ],
       includeAdult: false,
     },
     // awesome-zhuiju-free：人工精选 TVBox 配置地址清单（spec N2）
@@ -307,25 +312,32 @@ export async function fetchSourceList(runtime, fetchImpl = fetch) {
     out.push({ name, url });
   }
 
-  // LunaTV-config 裸 API：合成伪配置，走 step2 内联通道，跳过抓配置→解密→提取（spec new-feeds §L1）
+  // 白名单种子源：裸 API 合成伪配置，走 step2 内联通道，跳过抓配置→解密→提取（spec new-feeds §L1）。
+  // 三份源各自独立抓取：一份挂了不影响其余；老 runtime.json 里的字符串 URL 继续可用。
   if (runtime?.source?.luna?.enabled !== false) {
-    const url = String(runtime?.source?.luna?.url || DEFAULTS.source.luna.url).trim();
-    try {
-      const res = await fetchImpl(url, {
-        headers: { 'User-Agent': UA_BROWSER },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const cfg = lunaToConfig(JSON.parse(await res.text()), {
-        includeAdult: runtime?.source?.luna?.includeAdult === true,
-      });
-      if (!cfg.sites.length) throw new Error('无可用API');
-      if (!seen.has(url)) {
-        seen.add(url);
-        out.push({ name: 'LunaTV', url, config: cfg });
+    const rawUrls = runtime?.source?.luna?.url ?? DEFAULTS.source.luna.url;
+    const urls = Array.isArray(rawUrls) ? rawUrls : [rawUrls];
+    for (const raw of urls) {
+      const url = String(raw || '').trim();
+      if (!/^https?:\/\//i.test(url)) continue;
+      try {
+        const res = await fetchImpl(url, {
+          headers: { 'User-Agent': UA_BROWSER },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cfg = lunaToConfig(JSON.parse(await res.text()), {
+          includeAdult: runtime?.source?.luna?.includeAdult === true,
+        });
+        if (!cfg.sites.length) throw new Error('无可用API');
+        if (!seen.has(url)) {
+          seen.add(url);
+          const tag = url.split('/').filter(Boolean).slice(-2).join('/').replace(/\.json$/i, '');
+          out.push({ name: `LunaTV/${tag}`, url, config: cfg, seeded: true });
+        }
+      } catch (e) {
+        failures.push(`luna ${url} -> ${e.message}`);
       }
-    } catch (e) {
-      failures.push(`luna ${url} -> ${e.message}`);
     }
   }
 
@@ -881,6 +893,8 @@ export function collectSites(configs) {
       }
       norm.sourceUrl = item.url;
       norm.sourceName = item.name || '';
+      // 白名单种子源：深探池排序时优先，避免被自动挖掘的低质站挤到后面
+      norm.seeded = item.seeded === true;
 
       const seen = keyCount.get(norm.key) || 0;
       keyCount.set(norm.key, seen + 1);
@@ -1337,7 +1351,10 @@ export async function searchOne(api, title, opts = {}) {
   const { fetchImpl = fetch, timeoutMs = 10000 } = opts;
   const base = String(api || '').trim();
   const url = base + (base.includes('?') ? '&' : '?') + 'ac=detail&wd=' + encodeURIComponent(title);
-  const empty = { title: String(title || ''), hit: false, time: '', ep: null, ongoing: true, error: '' };
+  const empty = {
+    title: String(title || ''), hit: false, time: '', ep: null, ongoing: true,
+    error: '', hasResults: false,
+  };
   try {
     const { res, attempts } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
     if (!res || !res.ok) {
@@ -1352,7 +1369,8 @@ export async function searchOne(api, title, opts = {}) {
     }
     const list = Array.isArray(j && j.list) ? j.list : [];
     const hit = list.find((x) => String((x && x.vod_name) || '').trim() === String(title).trim());
-    if (!hit) return empty;
+    // 搜索答了、也给了片单，只是没有这部热片：内容活着，别和「搜索全挂」混为一谈
+    if (!hit) return { ...empty, hasResults: list.length > 0 };
     const prog = parseEpisodes(hit.vod_remarks);
     return {
       title: String(title || ''),
@@ -2351,7 +2369,14 @@ export function computeFinalScore(x) {
 export function selectDeepPool(entries) {
   return (entries || [])
     .filter((x) => x && x.ok && x.pan !== 'B' && x.kind === 'cms' && /^https?:\/\//i.test(x.api || ''))
-    .sort((a, b) => (Number(a.ttfbMs) || 0) - (Number(b.ttfbMs) || 0));
+    .sort((a, b) => {
+      // 白名单种子源先探完：它们经过多仓共识 + 搜索校验，命中率远高于自动挖掘站。
+      // deepProbeN 有限时尤其关键——否则名额会被先回来的垃圾站占满。
+      const sa = a.seeded === true ? 0 : 1;
+      const sb = b.seeded === true ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      return (Number(a.ttfbMs) || 0) - (Number(b.ttfbMs) || 0);
+    });
 }
 
 /**
@@ -2371,7 +2396,11 @@ export function applyHardElimination(entries, opts = {}) {
     // 搜索接口全挂时 coverage 也是 0，那是尺子坏了，不是站里没片——
     // 字段缺失（老的调用方/测试）按可信处理，保持原行为。
     const hotEvaluable = x.validSearches === undefined ? true : Number(x.validSearches) > 0;
-    if (requireHot && hotEvaluable && Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0) return false;
+    // 搜索接口答了、能给片单，只是片名对不上热片：按可播放行，不算「没内容」
+    if (
+      requireHot && hotEvaluable && x.contentAlive !== true &&
+      Number.isFinite(Number(x.coverage)) && Number(x.coverage) === 0
+    ) return false;
     return true;
   });
 }
@@ -3066,6 +3095,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         error: p.error,
         warnings: p.warnings || [],
         pan: t ? t.pan : null,
+        seeded: src ? src.seeded === true : false,
         searchable: src ? src.searchable : undefined,
         quickSearch: src ? src.quickSearch : undefined,
       });
@@ -3103,7 +3133,10 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         );
       }
       stats.deepPool = pool.length;
-      logger.log(`      深探候选 ${pool.length} 个 CMS 直连（脚本站/网页站不参与取流）`);
+      stats.seedPool = pool.filter((x) => x.seeded === true).length;
+      logger.log(
+        `      深探候选 ${pool.length} 个 CMS 直连（种子源 ${stats.seedPool} 个优先，脚本站/网页站不参与取流）`
+      );
 
       const searchRows = [];
       const probed = [];
@@ -3207,12 +3240,31 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
               }
             })
           );
-          searchRows.push({ key: e.key, searches: searches.filter(Boolean) });
-          hitCount = searches.filter((s) => s && s.hit).length;
+          const done = searches.filter(Boolean);
+          searchRows.push({ key: e.key, searches: done });
+          hitCount = done.filter((s) => s.hit).length;
+          // playable-fallback：搜索答了且给了片单，只是片名对不上豆瓣完整片名——
+          // 站点内容活着，FongMi 里也放得了，不能按「覆盖 0」判死。
+          // 整页空列表时再用短词问一次（部分 CMS 搜不了长片名），任一有结果即算活着。
+          const validCount = done.filter((s) => !s.error).length;
+          e.contentAlive = done.some((s) => !s.error && s.hasResults === true);
+          if (needHot && hitCount === 0 && validCount > 0 && !e.contentAlive) {
+            const kws = Array.isArray(playCfg.hotProbeKeywords) && playCfg.hotProbeKeywords.length
+              ? playCfg.hotProbeKeywords.slice(0, 3)
+              : ['斗罗', '仙逆'];
+            await Promise.all(kws.map(async (kw) => {
+              try {
+                const r = await doSearch(e.api, String(kw), { timeoutMs: playCfg.searchTimeoutMs || 10000 });
+                if (r && !r.error && r.hasResults === true) e.contentAlive = true;
+              } catch {
+                /* 短词探活失败不影响主流程 */
+              }
+            }));
+          }
         }
         // 入榜预估：故意比 applyHardElimination 的「mbps>0」更严（要求 pb.ok 达标），
         // 宁可多探几个也不会少发；同域只算一个，与 rankAndSelect 的去重口径一致。
-        if (siteOk && (!needHot || hitCount > 0) && Number(e.ttfbMs) <= maxTtfb) {
+        if (siteOk && (!needHot || hitCount > 0 || e.contentAlive === true) && Number(e.ttfbMs) <= maxTtfb) {
           const d = e.domain || '';
           if (d && !eligibleDomains.has(d)) {
             eligibleDomains.add(d);
@@ -3295,9 +3347,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         const noSearch = verifiedList.filter((x) => Number(x.validSearches) === 0).length;
         const zeroCov = verifiedList.filter(
           (x) => Number(x.validSearches) > 0 && Number(x.coverage) === 0
-        ).length;
+        );
+        const fallback = zeroCov.filter((x) => x.contentAlive === true).length;
+        stats.playableFallback = fallback;
         logger.log(
-          `      热片覆盖：可播 ${verifiedList.length} 个里，搜不到任何热片 ${zeroCov} 个` +
+          `      热片覆盖：可播 ${verifiedList.length} 个里，搜不到任何热片 ${zeroCov.length} 个` +
+            (fallback ? `，其中 ${fallback} 个搜索有片单但片名不匹配（按可播放行）` : '') +
             (noSearch ? `，搜索接口不可用 ${noSearch} 个（不参与淘汰）` : '')
         );
       }

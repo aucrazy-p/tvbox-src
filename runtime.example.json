@@ -16,7 +16,11 @@
     ],
     "luna": {
       "enabled": true,
-      "url": "https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json",
+      "url": [
+        "https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json",
+        "https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/full.json",
+        "https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/lite.json"
+      ],
       "includeAdult": false
     },
     "zhuiju": {
@@ -53,6 +57,7 @@
     "minMbps": 0.8,
     "concurrency": 6,
     "requirePlayable": true,
+    "hotProbeKeywords": ["斗罗", "仙逆"],
     "searchTimeoutMs": 10000,
     "totalMs": 0,
     "playbackTimeoutMs": 8000,

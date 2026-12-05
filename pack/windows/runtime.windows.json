@@ -14,6 +14,15 @@
         "url": "http://www.xn--sss604efuw.net/tv"
       }
     ],
+    "luna": {
+      "enabled": true,
+      "url": [
+        "https://raw.githubusercontent.com/hafrey1/LunaTV-config/main/LunaTV-config.json",
+        "https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/full.json",
+        "https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/lite.json"
+      ],
+      "includeAdult": false
+    },
     "retries": 2,
     "lastGoodDir": "out/last-good"
   },
@@ -43,6 +52,7 @@
     "minMbps": 0.8,
     "concurrency": 6,
     "requirePlayable": true,
+    "hotProbeKeywords": ["斗罗", "仙逆"],
     "searchTimeoutMs": 10000,
     "totalMs": 0,
     "playbackTimeoutMs": 8000,

@@ -280,3 +280,43 @@ test('淘汰函数返回克隆对象时，eliminatedUnprobed 按 key 统计不�
   assert.equal(r.exitCode, 0);
   assert.equal(r.stats.eliminatedUnprobed, 0, '存活但未验证的站不该算进「已淘汰且未验证」');
 });
+
+test('playable-fallback：热片全未命中但短词搜到片单时，站仍可入榜', async () => {
+  const douban5 = {
+    ok: true,
+    subjects: Array.from({ length: 5 }, (_, i) => ({ title: `长片名热剧${i + 1}`, episodes_info: '更新至10集' })),
+  };
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban5,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '长片名热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    // 完整片名搜不到且空列表；默认短词「斗罗」能搜出片单 → 站点内容活着
+    searchOne: async (api, title) => ({
+      title, hit: false, time: '', ep: null, ongoing: true, error: '',
+      hasResults: title === '斗罗',
+    }),
+  }));
+  assert.equal(r.exitCode, 0, '短词兜底后不该按覆盖 0 淘汰');
+  assert.equal(r.stats.playableFallback, 1);
+  assert.equal(r.stats.selected, 1);
+});
+
+test('playable-fallback：热片没命中但搜索返回了别的片，直接判内容活着', async () => {
+  const douban5 = {
+    ok: true,
+    subjects: Array.from({ length: 5 }, (_, i) => ({ title: `热剧${i + 1}`, episodes_info: '更新至10集' })),
+  };
+  let shortProbes = 0;
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchDoubanHot: async () => douban5,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 2, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => {
+      if (title === '斗罗' || title === '仙逆') shortProbes++;
+      return { title, hit: false, time: '', ep: null, ongoing: true, error: '', hasResults: true };
+    },
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.selected, 1);
+  assert.equal(shortProbes, 0, '已有片单就不必再发短词探活请求');
+});
