@@ -10,7 +10,7 @@
 - **清晰度检测**：HLS `RESOLUTION` 优先，缺失时用 ffprobe 抽样兜底；480p 按 0.88 折算总分
 - 热度对照豆瓣热播榜，完结老片不计时效分
 - A/B 主机安全：`filter.blockedHosts` 硬过滤 + 可疑特征只标不删
-- 284+ 测试全绿，纯函数分层（抓取/解码/探测/播放/评分/过滤/发布）
+- 全量测试全绿，纯函数分层（抓取/解码/探测/播放/评分/过滤/发布）
 
 ## 使用方式
 
@@ -107,7 +107,7 @@ node daily.mjs --help                  # 帮助
 ## 开发与测试
 
 ```bash
-node --test tests/*.test.mjs     # 全量测试（284+ 用例）
+node --test tests/*.test.mjs     # 全量测试
 node pack/windows/build.mjs --node <node.exe路径>   # 本地组装 Windows 包
 ```
 

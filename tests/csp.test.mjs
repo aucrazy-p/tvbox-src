@@ -182,6 +182,14 @@ test('extractCmsApiFromExt 拉取失败返回 null 而不抛错', async () => {
   assert.equal(await extractCmsApiFromExt('./x.json', BASE, fake), null);
 });
 
+test('resolveCspOrigins 把 www 源站归一为裸主域，供后续同域去重使用', async () => {
+  const sites = [
+    { key: 'www', api: 'csp_XBPQ', ext: 'https://www.a.com/', sourceUrl: 'https://cfg.com/c.json' },
+  ];
+  const { resolved } = await resolveCspOrigins(sites, null);
+  assert.equal(resolved.get('www').domain, 'a.com');
+});
+
 test('resolveCspOrigins 结果带回 api 与 kind，供探测目标使用', async () => {
   let calls = 0;
   const fake = async (url) => {

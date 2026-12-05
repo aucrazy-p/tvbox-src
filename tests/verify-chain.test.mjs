@@ -194,6 +194,17 @@ test('applyHardElimination requirePlayable 时网盘/磁力一并淘汰（不再
   assert.deepEqual(kept.map((x) => x.key), ['cms']);
 });
 
+test('applyHardElimination 无条件丢弃网盘/磁力 B 类，不看 requirePlayable', () => {
+  const kept = applyHardElimination(
+    [
+      { key: 'pan', pan: 'B', mbps: 5, segOk: 1, segTotal: 1 },
+      { key: 'cms', mbps: 2 },
+    ],
+    {}
+  );
+  assert.deepEqual(kept.map((x) => x.key), ['cms']);
+});
+
 test('fetchPlayUrl 总预算耗尽即停，不把 3 个端点的超时叠成 3 倍', async () => {
   const api = 'https://slow.com/api.php/provide/vod';
   let calls = 0;

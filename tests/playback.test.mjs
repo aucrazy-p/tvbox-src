@@ -76,6 +76,23 @@ test('probePlayback 抽首/中/尾三片算吞吐，记录索引与首片 TTFB',
   assert.ok(calls.every((c) => c.referer === 'https://api.site.com/'), '分片请求要带 Referer');
 });
 
+test('probePlayback master 子列表返回网页时立即报索引错误，不拿子列表当分片', async () => {
+  const urls = [];
+  const fake = async (u) => {
+    urls.push(u);
+    if (u.endsWith('master.m3u8'))
+      return { ok: true, status: 200, text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/index.m3u8\n' };
+    if (u.endsWith('/720p/index.m3u8'))
+      return { ok: true, status: 200, text: async () => '<html>WAF</html>' };
+    return streamRes([chunk(64000)], 1);
+  };
+  const r = await probePlayback('https://play.com/master.m3u8', { fetchImpl: fake, timeoutMs: 3000 });
+  assert.equal(r.ok, false);
+  assert.equal(r.errorKind, 'index');
+  assert.match(r.error, /索引不是 m3u8/);
+  assert.equal(urls.filter((u) => u.endsWith('/720p/index.m3u8')).length, 1, '子列表地址不应被当分片再请求一次');
+});
+
 test('probePlayback 单片时只测 1 片，不重复抽', async () => {
   let segCalls = 0;
   const fake = async (u) => {

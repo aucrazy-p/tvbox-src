@@ -1191,7 +1191,7 @@ export async function resolveCspOrigins(sites, fetchJson) {
       let domain = '';
       if (origin) {
         try {
-          domain = new URL(origin).host.toLowerCase();
+          domain = safeHost(origin);
         } catch {
           domain = '';
         }
@@ -1964,19 +1964,32 @@ export async function probePlayback(m3u8Url, opts = {}) {
     result.resolutionSource = 'hls';
   }
   if (parsed.isMaster && parsed.segments.length) {
-    // 跟一层子列表
+    // 跟一层子列表。子列表拿不到或不是 m3u8，说明根本没拿到可播索引，
+    // 不能再把子列表地址当分片去请求——那会把真正的问题记成「分片全败」。
+    const subUrl = parsed.segments[0];
+    let sub;
     try {
       const res = await withTimeout(
-        fetchImpl(parsed.segments[0], { headers: chosenHeaders, signal: AbortSignal.timeout(timeoutMs) }),
+        fetchImpl(subUrl, { headers: chosenHeaders, signal: AbortSignal.timeout(timeoutMs) }),
         timeoutMs
       );
-      if (res.ok) {
-        const sub = await withTimeout(res.text(), timeoutMs);
-        parsed = parseM3u8(sub, parsed.segments[0]);
+      if (!res.ok) {
+        result.error = `子列表 HTTP ${res.status}`;
+        result.errorKind = 'index';
+        return result;
       }
-    } catch {
-      /* 子列表拿不到就按原样继续，后面会判 0 片 */
+      sub = await withTimeout(res.text(), timeoutMs);
+    } catch (e) {
+      result.error = `子列表拉取失败: ${(e && e.message) || e}`;
+      result.errorKind = 'index';
+      return result;
     }
+    if (!/#EXTM3U/i.test(sub)) {
+      result.error = '索引不是 m3u8（子列表返回了网页）';
+      result.errorKind = 'index';
+      return result;
+    }
+    parsed = parseM3u8(sub, subUrl);
   }
   const segs = parsed.segments;
   result.segTotal = Math.min(segs.length, concurrency);
@@ -2387,6 +2400,8 @@ export function applyHardElimination(entries, opts = {}) {
   const { minMbps = 0.8, requireHot = false, requirePlayable = false } = opts;
   return (entries || []).filter((x) => {
     if (!x) return false;
+    // 网盘/磁力站一律不进榜，显式丢掉，不依赖 requirePlayable 间接淘汰。
+    if (x.pan === 'B') return false;
     // 没有真实字节速率 = 没验证过能播；宁缺毋滥，不拿它凑数。
     // 网盘/磁力一样适用：它们本来就进不了榜，早淘汰早让计数说真话。
     if (requirePlayable && !(Number(x.mbps) > 0)) return false;
