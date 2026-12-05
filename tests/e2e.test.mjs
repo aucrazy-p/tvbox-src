@@ -26,6 +26,9 @@ function makeDeps(over = {}) {
     scoreHotSearch: () => new Map(),
     applyHardElimination: (xs) => xs,
     computeFinalScore: () => 0,
+    // e2e 不联网；固定线路由 dduotv.test.mjs 单独覆盖
+    fetchDduotvTokens: async () => ({ tokens: {}, errors: [] }),
+    createDduotvDecoder: async () => async () => ({ code: 0, msg: '测试未注入解码' }),
     fetchSourceList: async () => [{ name: 'S1', url: 'https://s1.com/c.json' }],
     fetchConfig: async () => ({
       config: { spider: 'https://s1.com/spider.jar', sites: [{ key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' }] },
@@ -96,6 +99,27 @@ test('正常流程 exit 0，产物写入 out/<时间戳>/', async () => {
 
   assert.ok(existsSync(join(r.runDir, 'report.md')));
   assert.ok(existsSync(join(r.runDir, 'sources.txt')));
+});
+
+test('固定线路解码成功时插到 Mr.Bone 后面并写出静态播放文件', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-pinned-'));
+  const r = await runPipeline(structuredClone(DEFAULTS), makeDeps({
+    outDir,
+    fetchDduotvTokens: async () => ({ tokens: { BBA: 'jjkk-x', co: 'co-x', qsvip: 'qsvip-x' }, errors: [] }),
+    createDduotvDecoder: async () => async (token, source) => ({
+      code: 1, msg: '解码成功', data: `https://cdn.example.com/${source}.m3u8`,
+    }),
+  }));
+  assert.equal(r.exitCode, 0);
+  const cfg = JSON.parse(readFileSync(join(r.runDir, 'config.json'), 'utf8'));
+  assert.equal(cfg.sites[0].key, 'mrbone-douban');
+  assert.deepEqual(cfg.sites.slice(1, 4).map((s) => s.key), [
+    'dduotv-bba', 'dduotv-co', 'dduotv-qsvip',
+  ]);
+  for (const name of ['dduotv-bba.json', 'dduotv-co.json', 'dduotv-qsvip.json']) {
+    assert.ok(existsSync(join(r.runDir, name)), '缺静态播放文件: ' + name);
+  }
+  assert.match(readFileSync(join(r.runDir, 'report.md'), 'utf8'), /固定线路（解码成功即写入/);
 });
 
 test('latest 指向本次运行目录', async () => {

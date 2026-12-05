@@ -8,9 +8,9 @@
 
 import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { webcrypto, createHash } from 'node:crypto';
+import { webcrypto, createHash, randomFillSync } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 
 export const VERSION = '1.0.0';
@@ -40,6 +40,14 @@ export const DEFAULTS = {
       enabled: true,
       url: 'https://raw.githubusercontent.com/laoma528/awesome-zhuiju-free/main/resources/resources.json',
       includeAdult: false,
+    },
+    // 固定写入最终名单的三条蓝光线路：解码成功即入榜，不参与测速/淘汰。
+    dduotv: {
+      enabled: true,
+      baseUrl: 'https://dduotv01.top',
+      vodId: 168459,
+      wasmFile: 'vendor/dduotv_decode.wasm',
+      publicBaseUrl: '', // 留空则用本地相对路径，远程订阅不可用
     },
     retries: 2,
     lastGoodDir: 'out/last-good',
@@ -2581,6 +2589,255 @@ export function buildMrbone(publicBaseUrl, name) {
   return { urls: [{ name: String(name || 'Mr.Bone'), url: `${base}/config.json` }] };
 }
 
+// ── 固定线路（dduotv 蓝光三条） ──────────────────────────────
+
+/** 从 dduotv 详情 + 聚合接口取三条蓝光 token；NB/PAN1/站外一律不取。 */
+export async function fetchDduotvTokens({ baseUrl = 'https://dduotv01.top', vodId = 168459, fetchImpl = fetch } = {}) {
+  const tokens = {};
+  const errors = [];
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '') || 'https://dduotv01.top';
+  const headers = {
+    Accept: 'application/json',
+    'X-Client': '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
+    'web-sign': 'ddtvf65f3a83d6d9ad6f',
+  };
+  const getJson = async (url) => {
+    const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(10000) });
+    if (!res || !res.ok) throw new Error(`HTTP ${res && res.status}`);
+    return typeof res.json === 'function' ? res.json() : JSON.parse(await res.text());
+  };
+  try {
+    const detail = await getJson(`${base}/api.php/web/vod/get_detail?vod_id=${vodId}`);
+    const row = detail && Array.isArray(detail.data) ? detail.data[0] : null;
+    if (row) {
+      const froms = String(row.vod_play_from || '').split('$$$');
+      const urls = String(row.vod_play_url || '').split('$$$');
+      for (const f of ['BBA', 'qsvip']) {
+        const i = froms.indexOf(f);
+        if (i >= 0) tokens[f] = (String(urls[i] || '').split('#')[0].split('$')[1] || '').trim();
+      }
+    }
+  } catch (e) {
+    errors.push(`详情接口: ${(e && e.message) || e}`);
+  }
+  try {
+    const agg = await getJson(`${base}/api.php/web/internal/search_aggregate?vod_id=${vodId}`);
+    const co = Array.isArray(agg && agg.data)
+      ? agg.data.find((x) => x && x.vod_play_from === 'co') : null;
+    if (co) tokens.co = (String(co.vod_play_url || '').split('#')[0].split('$')[1] || '').trim();
+  } catch (e) {
+    errors.push(`聚合接口: ${(e && e.message) || e}`);
+  }
+  return { tokens, errors };
+}
+
+/** 只接这三条；NB/PAN1 不接，站外已有线路不动。 */
+const PINNED_LINE_DEFS = [
+  { source: 'BBA', key: 'dduotv-bba', name: 'B8蓝光（固定）', label: 'B8蓝光', file: 'dduotv-bba.json' },
+  { source: 'co', key: 'dduotv-co', name: 'CO蓝光（固定）', label: 'CO蓝光', file: 'dduotv-co.json' },
+  { source: 'qsvip', key: 'dduotv-qsvip', name: '青山蓝光（固定）', label: '青山蓝光', file: 'dduotv-qsvip.json' },
+];
+
+/** 生成一份静态 CMS JSON：FongMi 以 type=1 读它，忽略查询参数，直接拿到可播地址。 */
+export function buildPinnedStaticJson({ name, playUrl, vodName = '' }) {
+  const title = String(name || '固定线路');
+  return {
+    code: 1,
+    msg: 'ok',
+    page: 1,
+    pagecount: 1,
+    limit: 1,
+    total: 1,
+    list: [{
+      vod_id: 1,
+      type_id: 1,
+      vod_name: String(vodName || `${title}·固定线路`),
+      vod_play_from: title,
+      vod_play_url: `第1集$${playUrl}`,
+    }],
+  };
+}
+
+/** 固定站点条目：只指向静态 JSON，不参与搜索/筛选/排序。 */
+export function buildPinnedSite({ key, name, file, baseUrl = '' }) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const api = base ? `${base}/${file}` : file;
+  return { key, name, type: 1, api, searchable: 0, quickSearch: 0, filterable: 0 };
+}
+
+/** 插到 Mr.Bone·豆瓣 后面；没找到豆瓣站就插到最前。 */
+export function insertPinnedSites(sites, pinned) {
+  const list = Array.isArray(sites) ? sites : [];
+  const add = Array.isArray(pinned) ? pinned.filter(Boolean) : [];
+  if (!add.length) return list;
+  const i = list.findIndex((s) => s && s.key === 'mrbone-douban');
+  const at = i < 0 ? 0 : i + 1;
+  return [...list.slice(0, at), ...add, ...list.slice(at)];
+}
+
+/**
+ * 把可用 token 解码成三条固定线路。任一条失败只跳过它，不影响其余。
+ * qsvip 上游偶发报错，最多试 2 次；BBA/CO 只试 1 次。
+ */
+export async function buildPinnedEntries({ tokens = {}, decode, baseUrl = '', vodName = '', cache = {}, now = Date.now() } = {}) {
+  const sites = [];
+  const files = {};
+  const failures = [];
+  const warnings = [];
+  const newCache = {};
+  if (!String(baseUrl || '').trim()) {
+    warnings.push('publicBaseUrl 为空：固定线路 api 只能本地访问，远程订阅不可用');
+  }
+  if (typeof decode !== 'function') return { sites, files, failures, warnings };
+
+  for (const def of PINNED_LINE_DEFS) {
+    const token = tokens[def.source];
+    if (!token) {
+      failures.push({ source: def.source, msg: '没有 token' });
+      continue;
+    }
+    // 实测 B8 与青山都会偶发「线路暂时停用」，重试后常能拿到地址；CO 偶发 API 错误也留一次重试。
+    const attempts = def.source === 'co' ? 2 : 3;
+    let res = null;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        res = await decode(token, def.source);
+      } catch (e) {
+        res = { code: 0, msg: (e && e.message) || String(e) };
+      }
+      if (res && res.code === 1 && res.data) break;
+    }
+    let playUrl = res && res.code === 1 ? res.data : '';
+    if (!playUrl) {
+      // B8 的地址实测能管十几天；对方解码偶发停顿时，用七天内成功地址兜底。
+      const cached = def.source === 'BBA' ? cache.BBA : null;
+      const fresh = cached && cached.url && now - Number(cached.ts || 0) < 7 * 86400000;
+      if (fresh) {
+        playUrl = cached.url;
+        newCache.BBA = cached;
+        warnings.push('B8 使用七天内的缓存地址（本次解码暂不可用）');
+      } else {
+        failures.push({ source: def.source, msg: (res && res.msg) || '解码失败' });
+        continue;
+      }
+    } else if (def.source === 'BBA') {
+      newCache.BBA = { url: playUrl, ts: now };
+    }
+    files[def.file] = buildPinnedStaticJson({ name: def.label, playUrl, vodName });
+    sites.push(buildPinnedSite({ key: def.key, name: def.name, file: def.file, baseUrl }));
+  }
+  return { sites, files, failures, warnings, cache: newCache };
+}
+
+/**
+ * 用站点自带的 WASM 生成 dduotv 解码请求并解析响应。
+ * 传入 wasm 字节而不是当场下载，离线/Windows 包都能用。
+ */
+export async function createDduotvDecoder(wasmBytes) {
+  let y, K = null, H = 0;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder('utf-8');
+  const V = () => { if (K === null || K.byteLength === 0) K = new Uint8Array(y.memory.buffer); return K; };
+  const _e = (p, l) => V().subarray(p >>> 0, (p >>> 0) + (l >>> 0));
+  const J = (p, l) => dec.decode(_e(p, l));
+  const U = (f, a) => { try { return f.apply(null, a); } catch (e) { y.__wbindgen_exn_store(W(e)); } };
+  const W = (e) => { const t = y.__externref_table_alloc(); y.__wbindgen_externrefs.set(t, e); return t; };
+  const ht = (e) => { const t = y.__wbindgen_externrefs.get(e); y.__externref_table_dealloc(e); return t; };
+  const we = (e, t, r) => {
+    let n = e.length, o = t(n, 1) >>> 0, s = V(), i = 0;
+    for (; i < n; i++) { const l = e.charCodeAt(i); if (l > 127) break; s[o + i] = l; }
+    if (i !== n) {
+      if (i !== 0) e = e.slice(i);
+      o = r(o, n, n = i + e.length * 3, 1) >>> 0;
+      const l = V().subarray(o + i, o + n), c = enc.encodeInto(e, l);
+      i += c.written; o = r(o, n, i, 1) >>> 0;
+    }
+    H = i; return o;
+  };
+  const mt = (e, t) => { const r = t(e.length * 1, 1) >>> 0; V().set(e, r / 1); H = e.length; return r; };
+  const imports = { './web_app_wasm_bg.js': {
+    __wbg_randomFillSync_f8c153b79f285817: (p, l) => randomFillSync(V().subarray(p >>> 0, p >>> 0 + l)),
+    __wbg_getRandomValues_b3f15fcbfabb0f8b: (p, l) => webcrypto.getRandomValues(V().subarray(p >>> 0, p >>> 0 + l)),
+    __wbg_crypto_86f2631e91b51511: () => W(webcrypto),
+    __wbg_process_3975fd6c72f520aa: () => W({ versions: process.versions }),
+    __wbg_versions_4e31226f5e8dc909: () => W(process.versions),
+    __wbg_node_e1f24f89a7336c2e: () => W({}),
+    __wbg_msCrypto_d562bbe83e0d4b91: () => W(undefined),
+    __wbg_require_b74f47fc2d022fd6: () => W({}),
+    __wbg_new_no_args_1c7c842f08d00ebb: (p, l) => W(new Function(J(p, l))),
+    __wbg_call_389efe28435a9388: (...a) => U(() => a[0].call(a[1]), a),
+    __wbg_call_4708e0c13bdc8e95: (...a) => U(() => a[0].call(a[1], a[2]), a),
+    __wbg_now_a3af9a2f4bbaa4d1: () => Date.now(),
+    __wbg_length_32ed9a279acd054c: (a) => a.length,
+    __wbg_prototypesetcall_bdcdcc5842e4d77d: (p, l, c) => { Uint8Array.prototype.set.call(_e(p, l), c); },
+    __wbg_new_with_length_a2c39cbe88fd8ff1: (a) => new Uint8Array(a >>> 0),
+    __wbg_subarray_a96e1fef17ed23cb: (a, b, c) => a.subarray(b >>> 0, c >>> 0),
+    __wbg_static_accessor_GLOBAL_THIS_e628e89ab3b1c95f: () => W(globalThis),
+    __wbg_static_accessor_SELF_a621d3dfbb60d0ce: () => W(globalThis),
+    __wbg_static_accessor_GLOBAL_12837167ad935116: () => W(globalThis),
+    __wbg_static_accessor_WINDOW_f8727f0cf888e0bd: () => W(globalThis),
+    __wbg___wbindgen_throw_be289d5034ed271b: (p, l) => { throw new Error(J(p, l)); },
+    __wbg___wbindgen_is_object_5ae8e5880f2c1fbd: (a) => typeof a === 'object' && a !== null,
+    __wbg___wbindgen_is_string_cd444516edc5b180: (a) => typeof a === 'string',
+    __wbg___wbindgen_is_function_0095a73b8b156f76: (a) => typeof a === 'function',
+    __wbg___wbindgen_is_undefined_9e4d92534c42d778: (a) => a === undefined,
+    __wbindgen_init_externref_table: () => {
+      const t = y.__wbindgen_externrefs;
+      const r = t.grow(4);
+      t.set(0, void 0); t.set(r + 0, void 0); t.set(r + 1, null); t.set(r + 2, true); t.set(r + 3, false);
+    },
+    __wbindgen_cast_0000000000000001: (p, l) => _e(p, l),
+    __wbindgen_cast_0000000000000002: (p, l) => J(p, l),
+  } };
+  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+  y = instance.exports;
+  y.__wbindgen_start();
+
+  const createReq = (token, source) => {
+    const r = we(token, y.__wbindgen_malloc, y.__wbindgen_realloc), n = H;
+    const o = we(source, y.__wbindgen_malloc, y.__wbindgen_realloc), s = H;
+    const i = y.create_decode_request(r, n, o, s);
+    const l = _e(i[0], i[1]).slice();
+    y.__wbindgen_free(i[0], i[1] * 1, 1);
+    return l;
+  };
+  const wrap = (ptr) => ({
+    ptr,
+    free() { y.__wbg_decoderesult_free(this.ptr >>> 0, 1); },
+    get code() { return y.decoderesult_code(this.ptr >>> 0); },
+    get msg() {
+      const n = y.decoderesult_msg(this.ptr >>> 0);
+      try { return J(n[0], n[1]); } finally { y.__wbindgen_free(n[0], n[1], 1); }
+    },
+    get data() {
+      const n = y.decoderesult_data(this.ptr >>> 0);
+      try { return J(n[0], n[1]); } finally { y.__wbindgen_free(n[0], n[1], 1); }
+    },
+  });
+  const parseResp = (buf) => {
+    const t = mt(buf, y.__wbindgen_malloc), r = H;
+    const n = y.parse_decode_response(t, r);
+    if (n[2]) throw ht(n[1]);
+    return wrap(n[0]);
+  };
+
+  return async function decode(token, source) {
+    const body = createReq(token, source);
+    const headers = {
+      'Content-Type': 'application/x-protobuf',
+      Accept: 'application/x-protobuf',
+      'X-Client': '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
+      'web-sign': 'ddtvf65f3a83d6d9ad6f',
+    };
+    const res = await fetch('https://dduotv01.top/api.php/web/decode/url', {
+      method: 'POST', headers, body, signal: AbortSignal.timeout(8000),
+    });
+    const out = parseResp(new Uint8Array(await res.arrayBuffer()));
+    try { return { code: out.code, msg: out.msg, data: out.data }; }
+    finally { out.free(); }
+  };
+}
+
 /** 生成人读报告，失败与排除原因都要如实记录，不粉饰 */
 export function renderReport(entries, stats = {}) {
   const lines = [];
@@ -2652,6 +2909,15 @@ export function renderReport(entries, stats = {}) {
     for (const x of suspicious) {
       lines.push(`- **${x.name || x.key}**（${x.domain || x.url || ''}）：${x.warnings.join('、')}`);
     }
+  }
+
+  if (stats.pinned) {
+    lines.push('');
+    lines.push('## 固定线路（解码成功即写入，未参与测速/淘汰）');
+    lines.push('');
+    for (const s of stats.pinned.sites || []) lines.push(`- ${s.name}：${s.api}`);
+    for (const f of stats.pinned.failures || []) lines.push(`- 跳过 ${f.source}：${f.msg}`);
+    for (const w of stats.pinned.warnings || []) lines.push(`- 注意：${w}`);
   }
 
   lines.push('');
@@ -2967,6 +3233,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     computeFinalScore: doFinalScore = computeFinalScore,
     rankAndSelect: doRank = rankAndSelect,
     buildConfig: doBuildConfig = buildConfig,
+    fetchDduotvTokens: doFetchDduotvTokens = fetchDduotvTokens,
+    createDduotvDecoder: doCreateDduotvDecoder = createDduotvDecoder,
     renderReport: doRender = renderReport,
     publish: doPublish = publish,
     outDir = 'out',
@@ -3473,6 +3741,51 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     } else if (feat.reason && feat.reason !== 'disabled') {
       logger.warn(`      豆瓣站未追加：${feat.reason}`);
     }
+    // 固定蓝光线路：解码成功即写进最终名单，不参与测速/热片/同域淘汰。
+    let pinned = { sites: [], files: {}, failures: [], warnings: [] };
+    const ddCfg = runtime.source && runtime.source.dduotv;
+    if (ddCfg && ddCfg.enabled !== false) {
+      const cachePath = join(String((runtime.source && runtime.source.lastGoodDir) || 'out/last-good'), 'dduotv-pinned.json');
+      let pinnedCache = {};
+      try {
+        if (existsSync(cachePath)) pinnedCache = JSON.parse(readFileSync(cachePath, 'utf8')) || {};
+      } catch {
+        pinnedCache = {};
+      }
+      try {
+        const base = String(ddCfg.baseUrl || 'https://dduotv01.top');
+        const vodId = Number(ddCfg.vodId || 168459);
+        const { tokens, errors } = await doFetchDduotvTokens({ baseUrl: base, vodId });
+        for (const e of errors) pinned.failures.push({ source: '接口', msg: e });
+        const wasmRel = String(ddCfg.wasmFile || 'vendor/dduotv_decode.wasm').replace(/^\.\//, '');
+        const wasmBytes = readFileSync(new URL(wasmRel, import.meta.url));
+        const decode = await doCreateDduotvDecoder(wasmBytes);
+        const pubBase = String(ddCfg.publicBaseUrl || (runtime.publish && runtime.publish.publicBaseUrl) || '').trim();
+        pinned = await buildPinnedEntries({
+          tokens,
+          decode,
+          baseUrl: pubBase,
+          vodName: (runtime.output && runtime.output.configName) || '固定线路',
+          cache: pinnedCache,
+        });
+        if (!dryRun && pinned.cache && Object.keys(pinned.cache).length) {
+          mkdirSync(dirname(cachePath), { recursive: true });
+          writeFileSync(cachePath, JSON.stringify(pinned.cache, null, 2));
+        }
+        for (const e of errors) pinned.failures.push({ source: '接口', msg: e });
+        config.sites = insertPinnedSites(config.sites, pinned.sites);
+        stats.pinned = pinned;
+        logger.log(
+          `      固定线路：写入 ${pinned.sites.length}/3${pinned.failures.length ? `，跳过 ${pinned.failures.length}` : ''}（不参与测速/淘汰）`
+        );
+        for (const f of pinned.failures) logger.warn(`        ${f.source}：${f.msg}`);
+        for (const w of pinned.warnings) logger.warn(`        ${w}`);
+      } catch (e) {
+        stats.pinned = { ...pinned, failures: [...pinned.failures, { source: '固定线路', msg: (e && e.message) || String(e) }] };
+        logger.warn(`      固定线路未能初始化：${(e && e.message) || e}`);
+      }
+    }
+
     const mrbone = buildMrbone(
       runtime.publish && runtime.publish.publicBaseUrl,
       (runtime.output && runtime.output.configName) || 'Mr.Bone'
@@ -3509,6 +3822,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     const runDir = join(outDir, runStamp());
     mkdirSync(runDir, { recursive: true });
     writeFileSync(join(runDir, 'config.json'), JSON.stringify(config, null, 2));
+    for (const [name, obj] of Object.entries(pinned.files || {})) {
+      writeFileSync(join(runDir, name), JSON.stringify(obj, null, 2));
+    }
     writeFileSync(join(runDir, 'report.md'), report);
     writeFileSync(join(runDir, 'sources.txt'), sourcesTxt);
 
@@ -3552,11 +3868,15 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       writeFileSync(join(outDir, 'latest.txt'), runDir);
     }
 
+    const pinnedPublish = Object.fromEntries(
+      Object.entries(pinned.files || {}).map(([name, obj]) => [name, JSON.stringify(obj, null, 2)])
+    );
     const pub = await doPublish(runtime, {
       'config.json': JSON.stringify(config, null, 2),
       'luna.json': lunaJson,
       'luna.txt': lunaTxt,
       'report.md': report,
+      ...pinnedPublish,
       ...(mrboneJson ? { 'mrbone.json': mrboneJson } : {}),
     });
     if (pub.local && pub.local.ok === false) {

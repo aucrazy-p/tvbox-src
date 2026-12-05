@@ -23,6 +23,13 @@
       ],
       "includeAdult": false
     },
+    "dduotv": {
+      "enabled": true,
+      "baseUrl": "https://dduotv01.top",
+      "vodId": 168459,
+      "wasmFile": "vendor/dduotv_decode.wasm",
+      "publicBaseUrl": ""
+    },
     "retries": 2,
     "lastGoodDir": "out/last-good"
   },

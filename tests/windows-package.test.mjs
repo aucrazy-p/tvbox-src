@@ -120,14 +120,14 @@ test('makeZip 产出的 zip 结构合法（真解压+内容比对）', () => {
   assert.deepEqual(readFileSync(join(dest, 'dir/inner.bin')), Buffer.from([0, 1, 2, 3]));
 });
 
-test('buildPackage 组装的包含五个文件并带顶层目录，runtime.windows.json 改名 runtime.json', async () => {
+test('buildPackage 组装的包含六个文件并带顶层目录，解码 wasm 一并打包', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tvbox-pkg-'));
   const zipPath = join(dir, 'pkg.zip');
   await buildPackage({ nodeExePath: process.execPath, rootDir: ROOT, outZip: zipPath });
   const dest = join(dir, 'out');
   extractZip(zipPath, dest);
   const top = 'tvbox-src-windows-v1.0.0';
-  for (const name of ['node/node.exe', 'daily.mjs', 'runtime.json', 'run.bat', 'README.txt']) {
+  for (const name of ['node/node.exe', 'daily.mjs', 'runtime.json', 'run.bat', 'README.txt', 'vendor/dduotv_decode.wasm']) {
     assert.ok(existsSync(join(dest, top, ...name.split('/'))), '包缺文件: ' + top + '/' + name);
   }
   // zip 内 run.bat 必须是 CRLF（cmd 多行块解析安全），且无 BOM
