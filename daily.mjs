@@ -2962,7 +2962,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
                     lastGoodDir: runtime.source?.lastGoodDir || '',
                   });
                   if (expandWarehouse(r2.config)) continue; // 只展开一层
-                  configs.push({ url: s2.url, name: `${src.name}/${s2.name}`, config: r2.config });
+                  configs.push({
+                    url: s2.url,
+                    name: `${src.name}/${s2.name}`,
+                    config: r2.config,
+                    seeded: src.seeded === true,
+                  });
                   okN++;
                 } catch (e2) {
                   failures.push(`${src.name}/${s2.name}: ${e2.message}`);
@@ -2973,7 +2978,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
               continue;
             }
 
-            configs.push({ url: src.url, name: src.name, config });
+            // seeded 必须透传：漏掉它，白名单种子源会在深探池里排到最后（线上实测恒为 0）
+            configs.push({ url: src.url, name: src.name, config, seeded: src.seeded === true });
             if (via === 'cached') stats.cachedConfigs = (stats.cachedConfigs || 0) + 1;
             if (verbose) logger.log(`      OK  ${src.name} (${via})`);
           } catch (e) {

@@ -320,3 +320,23 @@ test('playable-fallback：热片没命中但搜索返回了别的片，直接判
   assert.equal(r.stats.selected, 1);
   assert.equal(shortProbes, 0, '已有片单就不必再发短词探活请求');
 });
+
+test('种子源标记必须从 fetchSourceList 透传到深探池（configs.push 不能丢字段）', async () => {
+  const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
+    fetchSourceList: async () => [{
+      name: 'LunaTV/agg-full',
+      url: 'https://raw.githubusercontent.com/smallmain/moontv-aggr-config/main/full.json',
+      seeded: true,
+      config: {
+        spider: 'https://s1.com/spider.jar',
+        sites: [{ key: 'SEED', name: '种子站', type: 0, api: 'https://seed.example/api.php/provide/vod' }],
+      },
+    }],
+    fetchDoubanHot: async () => douban,
+    fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
+    probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
+    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.seedPool, 1, 'seedPool 应为 1——上一轮 configs.push 丢了 seeded 导致线上恒为 0');
+});
