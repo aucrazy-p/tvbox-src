@@ -341,15 +341,39 @@ test('种子源标记必须从 fetchSourceList 透传到深探池（configs.push
   assert.equal(r.stats.seedPool, 1, 'seedPool 应为 1——上一轮 configs.push 丢了 seeded 导致线上恒为 0');
 });
 
-test('漏斗拆解数与 eligible 同口径：线上日志能直接看到达标站死在哪关', async () => {
+test('漏斗拆解数与 eligible 同口径：多站场景真正走到同域/热片/TTFB 三个分支', async () => {
+  // 5 部热片触发 needHot；4 个站分别命中：入榜、同域重复、热片不匹配、TTFB 超标
+  const hot5 = { ok: true, subjects: Array.from({ length: 5 }, (_, i) => ({
+    title: `热剧${i + 1}`, episodes_info: '更新至10集',
+  })) };
+  const sites = [
+    { key: 'A', name: 'A站', type: 0, api: 'https://a.com/api' },
+    { key: 'B', name: 'B站同域', type: 0, api: 'https://a.com/api2' },
+    { key: 'C', name: 'C站热片不匹配', type: 0, api: 'https://b.com/api' },
+    { key: 'D', name: 'D站TTFB超标', type: 0, api: 'https://c.com/api' },
+  ];
   const r = await runPipeline(structuredClone(DEFAULTS), baseDeps({
-    fetchDoubanHot: async () => douban,
+    fetchConfig: async () => ({ config: { spider: 'https://s1.com/spider.jar', sites }, via: 'raw' }),
+    probeAll: (items) => items.map((it) => ({
+      key: it.key, url: it.url, ok: true, status: 200,
+      ttfbMs: it.key === 'D' ? 9000 : 100, bytes: 4096, error: '',
+    })),
+    fetchDoubanHot: async () => hot5,
     fetchPlayUrl: async () => ({ ok: true, m3u8: 'https://p.com/a.m3u8', vodName: '热剧1', vodId: '1', via: 'list', error: '' }),
     probePlayback: async () => ({ ok: true, mbps: 3, segOk: 3, segTotal: 3, firstSegTtfbMs: 100, level: 'good', certExpired: false }),
-    searchOne: async (api, title) => ({ title, hit: true, time: '2026-12-02 10:00:00', ep: 10, ongoing: true, error: '' }),
+    searchOne: async (api, title) => ({
+      title, hit: !api.includes('b.com'), time: '2026-12-02 10:00:00', ep: 10,
+      ongoing: true, error: '', hasResults: !api.includes('b.com'),
+    }),
   }));
   assert.equal(r.exitCode, 0);
-  assert.ok(r.stats.eligibleFunnel, '必须产出漏斗拆解');
-  assert.equal(r.stats.eligibleFunnel.eligible, r.stats.eligible, '拆解的入榜数必须与早停口径一致');
-  assert.equal(r.stats.eligibleFunnel.playable, r.stats.playable, '拆解的达标数必须与达标计数一致');
+  const f = r.stats.eligibleFunnel;
+  assert.ok(f, '必须产出漏斗拆解');
+  assert.deepEqual(
+    { playable: f.playable, hot: f.hotDropped, ttfb: f.ttfbDropped, dup: f.dupDropped, eligible: f.eligible },
+    { playable: 4, hot: 1, ttfb: 1, dup: 1, eligible: 1 },
+    '四个达标站必须分别落到四个不同分支，不能只靠单站平凡通过'
+  );
+  assert.equal(f.eligible, r.stats.eligible, '拆解的入榜数必须与早停口径一致');
+  assert.equal(f.playable, r.stats.playable, '拆解的达标数必须与达标计数一致');
 });

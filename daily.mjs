@@ -2591,8 +2591,8 @@ export function renderReport(entries, stats = {}) {
     ['取到播放地址', stats.playFetched],
     ['播放达标（可测/达标）', stats.playMeasured !== undefined ? `${stats.playMeasured} / ${stats.playable}` : undefined],
     ['预估可入榜', stats.eligible],
-    ['达标拆解（热片/TTFB/同域）', stats.eligibleFunnel
-      ? `${stats.eligibleFunnel.hotDropped} / ${stats.eligibleFunnel.ttfbDropped} / ${stats.eligibleFunnel.dupDropped}（独立域名 ${stats.eligibleFunnel.uniqueDomains}）`
+    ['达标拆解', stats.eligibleFunnel
+      ? `热片不匹配 ${stats.eligibleFunnel.hotDropped} / TTFB 超标 ${stats.eligibleFunnel.ttfbDropped} / 同域重复 ${stats.eligibleFunnel.dupDropped}（独立域名 ${stats.eligibleFunnel.uniqueDomains}）`
       : undefined],
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
@@ -3245,7 +3245,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
               ffprobeOff = true;
             }
             if (pb.mbps > 0) played++;
-            if (pb.ok) playable++;
+            if (pb.ok === true) playable++;
             siteOk = pb.ok === true;
             // 漏斗诊断用：与 eligible 判定共用同一份事实，避免另写一套口径导致数字对不上
             e.playOk = siteOk;
