@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULTS, fetchSourceList, lunaToConfig, parseZhuijuResources, expandWarehouse, toLunaApiSite, collectSites } from '../daily.mjs';
+import { DEFAULTS, fetchSourceList, lunaToConfig, parseZhuijuResources, expandWarehouse, toLunaApiSite, collectSites, encodeBase58, safeHost } from '../daily.mjs';
 
 // ───────────────────────── fixtures ─────────────────────────
 
@@ -287,4 +287,27 @@ test('collectSites 把 seeded 标记写到站点', () => {
   }]);
   assert.equal(sites[0].seeded, true);
   assert.equal(sites[0].sourceName, 'LunaTV/agg-full');
+});
+
+test('encodeBase58：标准 Bitcoin 字母表，含 UTF-8 与空串', () => {
+  assert.equal(encodeBase58(Buffer.from('hello world', 'utf8')), 'StV1DL6CwTryKyV');
+  assert.equal(encodeBase58(Buffer.from('{"a":1}', 'utf8')), '5feE1XZ5wJ');
+  assert.equal(encodeBase58(Buffer.from('', 'utf8')), '');
+  assert.match(encodeBase58(Buffer.from('中文内容', 'utf8')), /^[1-9A-HJ-NP-Za-km-z]+$/);
+});
+
+test('safeHost：去 www 前缀，端口与大小写照旧归一', () => {
+  assert.equal(safeHost('https://www.iqiyizyapi.com/api.php'), 'iqiyizyapi.com');
+  assert.equal(safeHost('http://WWW.Example.COM:8080/x'), 'example.com:8080');
+  assert.equal(safeHost('https://caiji.moduapi.cc/api'), 'caiji.moduapi.cc');
+});
+
+test('toLunaApiSite：www 变体与非 www 视为同域，只留先到的一个', () => {
+  const out = toLunaApiSite([
+    { key: 'a', name: '带www', api: 'https://www.iqiyizyapi.com/api.php/provide/vod', domain: 'www.iqiyizyapi.com', type: 0 },
+    { key: 'b', name: '不带www', api: 'https://iqiyizyapi.com/api.php/provide/vod', domain: 'iqiyizyapi.com', type: 0 },
+  ]);
+  assert.equal(Object.keys(out.api_site).length, 1, 'www 变体不该占两个名额');
+  assert.equal(Object.keys(out.api_site)[0], 'iqiyizyapi.com');
+  assert.equal(out.api_site['iqiyizyapi.com'].name, '带www');
 });

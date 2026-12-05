@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, DEFAULTS } from '../daily.mjs';
+import { runPipeline, DEFAULTS, encodeBase58 } from '../daily.mjs';
 
 function makeDeps(over = {}) {
   const okProbe = (items) =>
@@ -153,4 +153,19 @@ test('主榜为空时不写产物、不发布（避免用空配置覆盖线上�
   assert.equal(r.exitCode, 1);
   assert.equal(published, false, '主榜为空时绝不能发布');
   assert.match(r.error, /主榜为空/);
+});
+
+test('产物含 luna.txt：Base58 编码的 luna.json，订阅地址可用', async () => {
+  let pubFiles = null;
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-lunatxt-'));
+  const r = await runPipeline(structuredClone(DEFAULTS), makeDeps({
+    outDir,
+    publish: async (rt, files) => { pubFiles = files; return { ok: true, local: { ok: true }, sftp: null }; },
+  }));
+  assert.equal(r.exitCode, 0);
+  assert.ok(pubFiles && pubFiles['luna.txt'], '发布文件必须含 luna.txt');
+  const json = pubFiles['luna.json'];
+  assert.ok(json.endsWith('\n'), 'luna.json 应以换行结尾，与生态格式一致');
+  assert.equal(pubFiles['luna.txt'], encodeBase58(Buffer.from(json, 'utf8')), 'luna.txt 必须是 json 的 Base58 编码');
+  assert.ok(readFileSync(join(r.runDir, 'luna.txt'), 'utf8'), 'luna.txt 也应落盘到产物目录');
 });

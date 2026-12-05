@@ -474,7 +474,7 @@ export function toLunaApiSite(rankedEntries) {
     if (e.jar) continue;
     const api = typeof e.api === 'string' ? e.api.trim() : '';
     if (!/^https?:\/\//i.test(api)) continue;
-    let domain = typeof e.domain === 'string' ? e.domain.toLowerCase() : '';
+    let domain = typeof e.domain === 'string' ? e.domain.toLowerCase().replace(/^www\./i, '') : '';
     if (!domain) domain = safeHost(api);
     if (!domain || apiSite[domain]) continue;
     apiSite[domain] = {
@@ -3520,7 +3520,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     // LunaTV 订阅导出：只含通过探测的 CMS 站（spec new-feeds §L6）
     const lunaExport = toLunaApiSite(main);
     stats.lunaSites = Object.keys(lunaExport.api_site).length;
-    writeFileSync(join(runDir, 'luna.json'), JSON.stringify(lunaExport, null, 2));
+    // MoonTV/LunaTV 的订阅地址要 .txt（JSON 的 Base58 编码），.json 明文留作对照
+    const lunaJson = JSON.stringify(lunaExport, null, 2) + '\n';
+    const lunaTxt = encodeBase58(Buffer.from(lunaJson, 'utf8'));
+    writeFileSync(join(runDir, 'luna.json'), lunaJson);
+    writeFileSync(join(runDir, 'luna.txt'), lunaTxt);
 
     const mrboneJson = mrbone ? JSON.stringify(mrbone, null, 2) : '';
     if (mrboneJson) writeFileSync(join(runDir, 'mrbone.json'), mrboneJson);
@@ -3535,7 +3539,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
 
     const pub = await doPublish(runtime, {
       'config.json': JSON.stringify(config, null, 2),
-      'luna.json': JSON.stringify(lunaExport, null, 2),
+      'luna.json': lunaJson,
+      'luna.txt': lunaTxt,
       'report.md': report,
       ...(mrboneJson ? { 'mrbone.json': mrboneJson } : {}),
     });
@@ -3553,12 +3558,30 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
   }
 }
 
-function safeHost(url) {
+export function safeHost(url) {
   try {
-    return new URL(url).host.toLowerCase();
+    // 去 www：www.a.com 与 a.com 是同一家站，去重与导出都按裸主域算
+    return new URL(url).host.toLowerCase().replace(/^www\./i, '');
   } catch {
     return '';
   }
+}
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+/** 标准 Bitcoin Base58 编码（MoonTV/LunaTV 的 .txt 订阅格式就是把 JSON 字节编码成它） */
+export function encodeBase58(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || '');
+  if (!buf.length) return '';
+  let zeros = 0;
+  while (zeros < buf.length && buf[zeros] === 0) zeros++;
+  let num = BigInt('0x' + buf.toString('hex'));
+  let out = '';
+  while (num > 0n) {
+    out = BASE58_ALPHABET[Number(num % 58n)] + out;
+    num /= 58n;
+  }
+  return '1'.repeat(zeros) + out;
 }
 
 /** 全局 spider 取出现次数最多的那个 jar，覆盖最广 */
