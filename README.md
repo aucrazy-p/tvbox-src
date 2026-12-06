@@ -97,11 +97,13 @@ node daily.mjs --help                  # 帮助
 | `play.ffprobe` | `enabled` / `path` / `timeoutMs` / `maxBytes` | 清晰度 B 兜底；没装 ffprobe 自动降级为只读 RESOLUTION |
 | `featured` | `enabled` / `api` / `jar` | 豆瓣综合首页（`csp_Douban` 第三方 jar，md5 已钉死）；插在 `sites[0]` 当默认首页，不计入 topN，可一键关 |
 | `source.githubBlue` | `enabled` / `url` / `api` | 每天从 qist/tvbox 的 `jsm.json` 提取 `csp_YunDuo` 蓝光源；抓不到用内置兜底常量，固定插在 `sites[1]`，不参与测速淘汰 |
+| `source.subscriptionList` | `enabled` / `url` / `excludeNames` | 每天抓 123.txt 源清单（`{urls:[{name,url}]}`），按 name 精确剔除后外挂到 `mrbone.json`；失败用 last-good 缓存，再失败则 mrbone 只含我们的仓 |
 | `asset` | `timeoutMs` / `retries` | 豆瓣 jar 与蓝光源 spider.jar 的抓取超时、重试次数；下载后校验 md5，失败保留远程 URL 并告警 |
 | `filter` | `blockedHosts` / `suspiciousWarnOnly` | 主机黑名单、可疑扫描只标不删 |
 | `publish` | `publicBaseUrl` / `local` / `sftp` / `ftp` | 多仓地址前缀、本机 web 目录、SFTP、FTP |
 
 产物：`out/<时间戳>/config.json + mrbone.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
+`mrbone.json` 是多仓订阅：第一仓永远是 `Mr.Bone`（指向本轮 config.json，经过测速），后面跟进 `source.subscriptionList` 采集的外部源（不测速）。**必须填 `publish.publicBaseUrl` 才会生成 mrbone.json**，为空则整个文件不产出。
 豆瓣 jar 与蓝光源 spider.jar 校验通过后随配置一起发布在根目录（`./pandaQ261201.png` / `./spider.jar`）。
 **相对路径只对通过订阅 URL 导入的客户端生效**；把 `config.json` 当本地文件导入时，这两个 jar 找不到，对应站点会失效。
 

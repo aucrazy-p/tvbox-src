@@ -29,6 +29,18 @@
       "enabled": true,
       "url": "https://raw.githubusercontent.com/qist/tvbox/master/jsm.json",
       "api": "csp_YunDuo"
+    },
+    "subscriptionList": {
+      "enabled": true,
+      "url": "https://12586.kstore.space/123.txt",
+      "excludeNames": [
+        "戏曲音乐",
+        "少儿频道",
+        "南风",
+        "二月红",
+        "菜妮丝",
+        "小虎斑"
+      ]
     }
   },
   "output": {
