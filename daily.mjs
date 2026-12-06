@@ -2863,6 +2863,9 @@ export function renderReport(entries, stats = {}) {
     ['清晰度 ≥720p', stats.hdProbed],
     ['播放验证通过', stats.verified],
     ['未凑满 topN 缺口', stats.shortfall || undefined],
+    ['多仓外部源', stats.subscriptionList
+      ? `${stats.subscriptionList.count} 条（剔除 ${stats.subscriptionList.excluded}，来源 ${stats.subscriptionList.source}）`
+      : undefined],
     ['硬淘汰', stats.eliminated === undefined
       ? undefined
       : stats.eliminatedUnprobed
@@ -3239,6 +3242,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     publish: doPublish = publish,
     fetchBlueSource: doFetchBlue = fetchBlueSource,
     fetchBinaryAsset: doFetchBinary = fetchBinaryAsset,
+    fetchSubscriptionList: doFetchSubscriptionList = fetchSubscriptionList,
     outDir = 'out',
     logger = console,
   } = deps;
@@ -3784,9 +3788,30 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       }
       if (spiderLocal.warn) logger.warn(`      ${spiderLocal.warn}`);
     }
+    // 多仓外部源：抓 123.txt → 剔除指定项 → 外挂到 mrbone.json。
+    // 失败只告警并降级为空数组，不阻断主流程（与蓝光源同策略）。
+    const subCfg = runtime.source && runtime.source.subscriptionList;
+    let subscription = { urls: [], source: 'fallback', excluded: 0 };
+    if (subCfg && subCfg.enabled !== false) {
+      subscription = await doFetchSubscriptionList(subCfg.url, subCfg.excludeNames, {
+        retries: runtime.source && runtime.source.retries,
+        lastGoodDir: runtime.source && runtime.source.lastGoodDir,
+      });
+      if (subscription.error) {
+        logger.warn(`      外部源清单抓取失败，mrbone 仅含我们的仓：${subscription.error}`);
+      } else {
+        logger.log(`      多仓外部源：${subscription.urls.length} 条（剔除 ${subscription.excluded}，来源 ${subscription.source}）`);
+      }
+    }
+    stats.subscriptionList = {
+      count: subscription.urls.length,
+      source: subscription.source,
+      excluded: subscription.excluded,
+    };
     const mrbone = buildMrbone(
       runtime.publish && runtime.publish.publicBaseUrl,
-      (runtime.output && runtime.output.configName) || 'Mr.Bone'
+      (runtime.output && runtime.output.configName) || 'Mr.Bone',
+      subscription.urls
     );
     if (mrbone) {
       const subUrl = mrbone.urls[0].url.replace(/\/config\.json$/, '/mrbone.json');

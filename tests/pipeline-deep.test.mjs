@@ -21,6 +21,7 @@ function baseDeps(over = {}) {
     buildConfig: (entries) => ({ sites: entries.map((e) => ({ key: e.key, name: e.name, api: e.api })) }),
     publish: async () => ({ ok: true, local: { ok: true }, sftp: null }),
     fetchBlueSource: async () => ({ site: structuredClone(BLUE_SITE_FALLBACK), spider: '', source: 'fallback' }),
+    fetchSubscriptionList: async () => ({ urls: [], source: 'fallback', excluded: 0 }),
     fetchBinaryAsset: async () => ({ ok: false, error: 'stub' }),
     logger: { log() {}, warn() {}, error() {} },
     outDir: mkdtempSync(join(tmpdir(), 'tv-deep-')),

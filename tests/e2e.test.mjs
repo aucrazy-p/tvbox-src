@@ -40,6 +40,7 @@ function makeDeps(over = {}) {
       spider: './jar/spider.jar;md5;' + 'b'.repeat(32),
       source: 'fallback',
     }),
+    fetchSubscriptionList: async () => ({ urls: [], source: 'fallback', excluded: 0 }),
     fetchBinaryAsset: async (url) => ({
       ok: true,
       buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
@@ -195,6 +196,42 @@ test('端到端：蓝光固定 sites[1]，两个 jar 随 config 发布，全局 
   assert.ok(Buffer.isBuffer(pubFiles['spider.jar']), 'spider.jar 必须以 Buffer 发布');
   assert.ok(Buffer.isBuffer(pubFiles['pandaQ261201.png']), '豆瓣 jar 必须以 Buffer 发布');
   assert.equal(readFileSync(join(r.runDir, 'spider.jar'))[0], 0x50);
+});
+
+test('mrbone.json 外挂 123.txt 源：我们的仓排第一，外部源跟进，publicBaseUrl 必填', async () => {
+  const external = [
+    { name: '饭太硬', url: 'http://a.test/1' },
+    { name: '嗷呜', url: 'http://a.test/8' },
+  ];
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-mrbone-'));
+  const runtime = structuredClone(DEFAULTS);
+  runtime.publish.publicBaseUrl = 'https://fm.785211.xyz';
+  const deps = makeDeps({
+    outDir,
+    fetchSubscriptionList: async () => ({ urls: external, source: 'live', excluded: 6 }),
+  });
+  const r = await runPipeline(runtime, deps);
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.stats.subscriptionList.count, 2);
+  assert.equal(r.stats.subscriptionList.source, 'live');
+  const mb = JSON.parse(readFileSync(join(r.runDir, 'mrbone.json'), 'utf8'));
+  assert.deepEqual(mb.urls, [
+    { name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' },
+    ...external,
+  ]);
+  const report = readFileSync(join(r.runDir, 'report.md'), 'utf8');
+  assert.match(report, /多仓外部源/);
+});
+
+test('mrbone.json：publicBaseUrl 为空时不生成（即使抓到外部源）', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-mrbone-none-'));
+  const deps = makeDeps({
+    outDir,
+    fetchSubscriptionList: async () => ({ urls: [{ name: 'A', url: 'http://a.test' }], source: 'live', excluded: 0 }),
+  });
+  const r = await runPipeline(structuredClone(DEFAULTS), deps);
+  assert.equal(r.exitCode, 0);
+  assert.equal(existsSync(join(r.runDir, 'mrbone.json')), false);
 });
 
 test('产物含 luna.txt：Base58 编码的 luna.json，订阅地址可用', async () => {
