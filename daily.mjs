@@ -2818,12 +2818,18 @@ export async function fetchSubscriptionList(url, excludeNames = [], opts = {}) {
 /**
  * FongMi 多仓包装：{urls:[{name,url}]}。FongMi 只认多仓里的 name，
  * 单仓 config.json 顶层的 name 不生效。publicBaseUrl 为空时返回 null（不生成）。
+ * externalUrls 传入时跟在我们自己的仓后面（我们的仓排第一，FongMi 默认加载）。
+ * @param {string} publicBaseUrl
+ * @param {string} name 我们自己的仓名
+ * @param {{name:string,url:string}[]} [externalUrls]
  * @returns {{urls: {name: string, url: string}[]} | null}
  */
-export function buildMrbone(publicBaseUrl, name) {
+export function buildMrbone(publicBaseUrl, name, externalUrls = []) {
   const base = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return null;
-  return { urls: [{ name: String(name || 'Mr.Bone'), url: `${base}/config.json` }] };
+  const urls = [{ name: String(name || 'Mr.Bone'), url: `${base}/config.json` }];
+  if (Array.isArray(externalUrls)) urls.push(...externalUrls);
+  return { urls };
 }
 
 /** 生成人读报告，失败与排除原因都要如实记录，不粉饰 */

@@ -67,3 +67,21 @@ test('buildMrbone publicBaseUrl 为空时返回 null', () => {
   assert.equal(buildMrbone('', 'Mr.Bone'), null);
   assert.equal(buildMrbone(undefined, 'Mr.Bone'), null);
 });
+
+test('buildMrbone 带 externalUrls：我们的仓排第一，外部源跟进', () => {
+  const external = [
+    { name: '饭太硬', url: 'http://a.test/1' },
+    { name: '嗷呜', url: 'http://a.test/8' },
+  ];
+  const r = buildMrbone('https://fm.785211.xyz/', 'Mr.Bone', external);
+  assert.deepEqual(r, { urls: [
+    { name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' },
+    { name: '饭太硬', url: 'http://a.test/1' },
+    { name: '嗷呜', url: 'http://a.test/8' },
+  ] });
+});
+
+test('buildMrbone 不传 externalUrls 时行为与旧版一致', () => {
+  const r = buildMrbone('https://fm.785211.xyz', 'Mr.Bone');
+  assert.deepEqual(r, { urls: [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }] });
+});
