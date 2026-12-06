@@ -8,7 +8,6 @@
 - 连通性 ≠ 播放性：排名依据真实 m3u8 分片吞吐（低于 0.8 Mbps 硬淘汰），不是接口响应快慢
 - **无播放证据不进榜**：没测到真实速率的站一律不凑数，验证不足 66 就少发，报告写明缺口
 - **清晰度检测**：HLS `RESOLUTION` 优先，缺失时用 ffprobe 抽样兜底；480p 按 0.88 折算总分
-- **固定蓝光线路**：B8/BB、CO、青山三条解码成功后直接写进最终名单，排在 Mr.Bone·豆瓣 后面；不参与测速/热片/同域淘汰，报告单列「固定线路（未测速）」
 - 热度对照豆瓣热播榜，完结老片不计时效分
 - A/B 主机安全：`filter.blockedHosts` 硬过滤 + 可疑特征只标不删
 - 全量测试全绿，纯函数分层（抓取/解码/探测/播放/评分/过滤/发布）
@@ -91,8 +90,7 @@ node daily.mjs --help                  # 帮助
 
 | 段 | 关键字段 | 说明 |
 |---|---|---|
-| `source` | `extraUrls` / `luna` / `zhuiju` / `dduotv` / `retries` / `lastGoodDir` | 额外源、白名单种子源、精选源、固定蓝光线路、重试次数、缓存目录 |
-| `source.dduotv` | `enabled` / `baseUrl` / `vodId` / `wasmFile` / `publicBaseUrl` | 三条固定蓝光线路；`publicBaseUrl` 留空时 api 只能本地访问，远程订阅不可用 |
+| `source` | `extraUrls` / `retries` / `lastGoodDir` | 额外配置源、瞬态错重试次数、上次成功缓存目录 |
 | `output` | `topN` / `maxTtfbMs` / `keepRuns` / `configName` | 主榜条数（66）、接口超时、历史目录保留数、多仓显示名 |
 | `probe` | `concurrency` / `timeoutMs` | 探测并发与超时 |
 | `play` | `minMbps` / `deepProbeN` / `deepBudgetMs` / `concurrency` / `requirePlayable` / `totalMs` | 吞吐硬淘汰线（0.8）、深探上限（0=探够 topN 即停）、深探时间预算（15 分钟）、站间并发（6）、无播放证据不进榜、单站取流总预算（0=按端点数自动推导） |
@@ -101,7 +99,7 @@ node daily.mjs --help                  # 帮助
 | `filter` | `blockedHosts` / `suspiciousWarnOnly` | 主机黑名单、可疑扫描只标不删 |
 | `publish` | `publicBaseUrl` / `local` / `sftp` / `ftp` | 多仓地址前缀、本机 web 目录、SFTP、FTP |
 
-产物：`out/<时间戳>/config.json + mrbone.json + dduotv-*.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
+产物：`out/<时间戳>/config.json + mrbone.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
 
 `report.md` 的「清晰度」列取 `RESOLUTION` 或 ffprobe 的高度；未测到写「未知」。
 「未凑满 topN 缺口」> 0 说明本次验证通过的站不足 66 个，程序不会用未验证站补位。

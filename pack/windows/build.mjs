@@ -5,8 +5,7 @@
  *   - 只接收【已校验】的 node.exe 路径，不下载、不校验哈希——
  *     下载与 SHASUMS256 校验在 GitHub Actions workflow 层完成。
  *   - 组装 zip：node/node.exe + daily.mjs + runtime.json(由 runtime.windows.json 改名)
- *     + run.bat + README.txt + vendor/dduotv_decode.wasm，
- *     stored 方式写入（node.exe 约 80MB，再压缩收益低）。
+ *     + run.bat + README.txt，stored 方式写入（node.exe 约 80MB，再压缩收益低）。
  *
  * 用法：
  *   node pack/windows/build.mjs --node <node.exe路径> [--out <输出zip>] [--root <仓库根>]
@@ -126,7 +125,6 @@ export async function buildPackage({ nodeExePath, rootDir, outZip }) {
     { name: `${top}runtime.json`, data: readFileSync(join(packDir, 'runtime.windows.json')) },
     { name: `${top}run.bat`, data: toCrlf(readFileSync(join(packDir, 'run.bat'))) },
     { name: `${top}README.txt`, data: readFileSync(join(packDir, 'README.txt')) },
-    { name: `${top}vendor/dduotv_decode.wasm`, data: readFileSync(join(rootDir, 'vendor', 'dduotv_decode.wasm')) },
   ];
   const zip = makeZip(entries);
   mkdirSync(dirname(outZip), { recursive: true });
