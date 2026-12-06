@@ -115,6 +115,35 @@ test('蓝光源抓取：网络异常用兜底常量且记录原因', async () =>
   assert.match(r.error, /ECONNRESET/);
 });
 
+test('蓝光源抓取：兜底常量必须自带 spider 声明，否则蓝光无 jar', async () => {
+  const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => {
+    throw new Error('down');
+  });
+  assert.match(r.spider, /spider\.jar;md5;[0-9a-f]{32}/,
+    '兜底必须带 spider 声明，否则 localizeSpider 返回空 jar，蓝光源继承不含 YunDuo 的全局 spider');
+});
+
+test('本地化函数读 runtime.asset 配置，而非写死 DEFAULTS', async () => {
+  let captured = null;
+  await localizeFeaturedJar(
+    { jar: 'http://x.test/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb', api: 'csp_Douban' },
+    async (url, opts) => { captured = opts; return { ok: false, error: 'stub' }; },
+    { timeoutMs: 1234, retries: 7 }
+  );
+  assert.equal(captured.timeoutMs, 1234);
+  assert.equal(captured.retries, 7);
+
+  let spiderOpts = null;
+  await localizeSpider(
+    './jar/spider.jar;md5;' + 'a'.repeat(32),
+    'https://x.test/jsm.json',
+    async (url, opts) => { spiderOpts = opts; return { ok: false, error: 'stub' }; },
+    { timeoutMs: 5678, retries: 9 }
+  );
+  assert.equal(spiderOpts.timeoutMs, 5678);
+  assert.equal(spiderOpts.retries, 9);
+});
+
 test('蓝光源抓取：兜底常量返回独立副本，不被调用方改写', async () => {
   const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => {
     throw new Error('down');

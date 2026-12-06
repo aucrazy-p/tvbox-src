@@ -2591,9 +2591,10 @@ export function buildConfig(entries, spider = '') {
  * 不符或下载失败一律保留远程 URL，绝不静默替换。
  * @param {object} featured runtime.featured
  * @param {Function} [fetchBinary]
+ * @param {{timeoutMs?: number, retries?: number}} [assetCfg] runtime.asset
  * @returns {Promise<{jar: string, asset: {name:string, buffer:Buffer}|null, warn: string}>}
  */
-export async function localizeFeaturedJar(featured, fetchBinary = fetchBinaryAsset) {
+export async function localizeFeaturedJar(featured, fetchBinary = fetchBinaryAsset, assetCfg = DEFAULTS.asset) {
   const remote = String((featured && featured.jar) || '').trim();
   if (!remote) return { jar: remote, asset: null, warn: '' };
   const parts = remote.split(';md5;');
@@ -2611,14 +2612,17 @@ export async function localizeFeaturedJar(featured, fetchBinary = fetchBinaryAss
 
   const r = await fetchBinary(parts[0], {
     expectedMd5: pinned,
-    timeoutMs: (DEFAULTS.asset && DEFAULTS.asset.timeoutMs) || 30000,
-    retries: (DEFAULTS.asset && DEFAULTS.asset.retries) || 2,
+    timeoutMs: (assetCfg && assetCfg.timeoutMs) || 30000,
+    retries: (assetCfg && assetCfg.retries) || 2,
   });
   if (!r || !r.ok || !r.buffer) {
     return { jar: remote, asset: null, warn: `豆瓣 jar 本地化失败：${(r && r.error) || '未知原因'}` };
   }
-  return { jar: `./${name};md5;${pinned}`, asset: { name, buffer: r.buffer }, warn: '' };
+  return { jar: `./${name};md5;${pinned}`, asset: { name, buffer: r.buffer }, warn: '', local: true };
 }
+
+/** 兜底 spider 声明：实测 jsm.json 顶层值，抓不到 jsm 时仍要拿到含 YunDuo 插件的 jar */
+export const BLUE_SPIDER_FALLBACK = './jar/spider.jar;md5;eed94600331e52c853b7d62f621967c8';
 
 /** 蓝光源兜底常量：qist/tvbox jsm.json 里 csp_YunDuo 现成条目，抓不到时用 */
 export const BLUE_SITE_FALLBACK = {
@@ -2646,7 +2650,7 @@ export const BLUE_SITE_FALLBACK = {
  */
 export async function fetchBlueSource(url, api = 'csp_YunDuo', fetchImpl = fetch) {
   const fallback = () => ({
-    site: structuredClone(BLUE_SITE_FALLBACK), spider: '', source: 'fallback',
+    site: structuredClone(BLUE_SITE_FALLBACK), spider: BLUE_SPIDER_FALLBACK, source: 'fallback',
   });
   try {
     const res = await fetchImpl(url, { signal: AbortSignal.timeout(30000) });
@@ -2692,9 +2696,10 @@ export function resolveAssetUrl(decl, baseUrl) {
 /**
  * 蓝光源专属 spider.jar 本地化。md5 与上游声明不符只告警不阻断；
  * 下载失败退回远程 URL，不伪造本地路径。
+ * @param {{timeoutMs?: number, retries?: number}} [assetCfg] runtime.asset
  * @returns {Promise<{jar: string, asset: {name, buffer}|null, warn: string, md5: string}>}
  */
-export async function localizeSpider(spiderDecl, jsmUrl, fetchBinary = fetchBinaryAsset) {
+export async function localizeSpider(spiderDecl, jsmUrl, fetchBinary = fetchBinaryAsset, assetCfg = DEFAULTS.asset) {
   const { url, declaredMd5 } = resolveAssetUrl(spiderDecl, jsmUrl);
   const remoteJar = `${url}${declaredMd5 ? `;md5;${declaredMd5}` : ''}`;
   if (!url) {
@@ -2703,8 +2708,8 @@ export async function localizeSpider(spiderDecl, jsmUrl, fetchBinary = fetchBina
   const r = await fetchBinary(url, {
     expectedMd5: '',
     requirePk: true,
-    timeoutMs: (DEFAULTS.asset && DEFAULTS.asset.timeoutMs) || 30000,
-    retries: (DEFAULTS.asset && DEFAULTS.asset.retries) || 2,
+    timeoutMs: (assetCfg && assetCfg.timeoutMs) || 30000,
+    retries: (assetCfg && assetCfg.retries) || 2,
   });
   if (!r || !r.ok || !r.buffer) {
     return {
@@ -2883,12 +2888,15 @@ export function renderReport(entries, stats = {}) {
     ['蓝光源 jar md5', stats.blueJar],
     ['抓取/解析异常', stats.blueError],
     ['蓝光源告警', stats.blueWarn],
+    ['豆瓣 jar', stats.featuredJar],
     ['豆瓣 jar 告警', stats.featuredJarWarn],
   ];
   for (const [k, v] of blueRows) {
     if (v) lines.push(`- **${k}**：${v}`);
   }
-  if (!stats.blueSource && !stats.featuredJarWarn) lines.push('- 本轮未启用本地化与蓝光源');
+  if (!stats.blueSource && stats.featuredJar === undefined && !stats.featuredJarWarn) {
+    lines.push('- 本轮未启用本地化与蓝光源');
+  }
 
   return lines.join('\n') + '\n';
 }
@@ -3682,11 +3690,12 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     // 豆瓣 jar 本地化必须在 appendFeatured 之前——后者直接读 featured.jar 写进 sites[0]
     const featureJar = runtime && runtime.featured && runtime.featured.enabled !== false
       && String(runtime.featured.api || '') === 'csp_Douban'
-      ? await localizeFeaturedJar(runtime.featured, doFetchBinary)
+      ? await localizeFeaturedJar(runtime.featured, doFetchBinary, runtime.asset)
       : { jar: '', asset: null, warn: '' };
     const featuredCfg = featureJar.jar
       ? { ...(runtime.featured || {}), jar: featureJar.jar }
       : runtime.featured;
+    stats.featuredJar = featureJar.local ? '本地化' : '远程';
     if (featureJar.warn) {
       stats.featuredJarWarn = featureJar.warn;
       logger.warn(`      ${featureJar.warn}`);
@@ -3706,7 +3715,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     let blueAsset = null;
     if (blueCfg && blueCfg.enabled !== false) {
       blueResult = await doFetchBlue(blueCfg.url, blueCfg.api);
-      const spiderLocal = await localizeSpider(blueResult.spider, blueCfg.url, doFetchBinary);
+      const spiderLocal = await localizeSpider(blueResult.spider, blueCfg.url, doFetchBinary, runtime.asset);
       blueAsset = spiderLocal.asset;
       stats.blueSource = blueResult.source;
       stats.blueJar = spiderLocal.jar ? spiderLocal.md5 : 'remote';
