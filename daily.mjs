@@ -41,9 +41,17 @@ export const DEFAULTS = {
       url: 'https://raw.githubusercontent.com/laoma528/awesome-zhuiju-free/main/resources/resources.json',
       includeAdult: false,
     },
+    // qist/tvbox 的 jsm.json：每天同步的 TVBox 配置合集，蓝光源 csp_YunDuo 从这里提取
+    githubBlue: {
+      enabled: true,
+      url: 'https://raw.githubusercontent.com/qist/tvbox/master/jsm.json',
+      api: 'csp_YunDuo',
+    },
     retries: 2,
     lastGoodDir: 'out/last-good',
   },
+  // 二进制资源（jar / 伪装图）抓取参数
+  asset: { timeoutMs: 30000, retries: 2 },
   output: { topN: 66, maxTtfbMs: 8000, keepRuns: 30, configName: 'Mr.Bone' },
   // 默认黑名单：已知被安全软件标记的恶意/滥用域名（2026-12-02 用户安全软件拦截
   // fs-im-kefu.7moor-fs1.com——木马 spider 挂在七陌客服文件 CDN 上，jar 检测触发）
@@ -2163,6 +2171,49 @@ async function fetchWithUaLadder(url, fetchImpl, { timeoutMs = 20000, headersOve
 }
 
 /**
+ * 抓取二进制资源（jar / 伪装图），校验 PK 头与 md5。
+ * 返回统一结构，不抛错——调用方决定是告警退回还是阻断。
+ * @param {string} url
+ * @param {{expectedMd5?: string, requirePk?: boolean, timeoutMs?: number, retries?: number, fetchImpl?: Function}} opts
+ * @returns {Promise<{ok: boolean, buffer?: Buffer, md5?: string, error?: string, md5Mismatch?: boolean}>}
+ */
+export async function fetchBinaryAsset(url, opts = {}) {
+  const {
+    expectedMd5 = '', requirePk = false, timeoutMs = 30000, retries = 2,
+    fetchImpl = fetch,
+  } = opts;
+  const tries = Math.max(1, Number(retries) + 1);
+  let last = { ok: false, error: '未尝试' };
+
+  for (let i = 0; i < tries; i++) {
+    try {
+      const { res } = await fetchWithUaLadder(url, fetchImpl, { timeoutMs });
+      if (!res) {
+        last = { ok: false, error: `HTTP 请求失败（第 ${i + 1} 次）` };
+        continue;
+      }
+      if (!res.ok) {
+        last = { ok: false, error: `HTTP ${res.status}` };
+        continue;
+      }
+      const buffer = await readResponseBody(res);
+      if (requirePk && !(buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b)) {
+        last = { ok: false, error: '非 PK 文件头（可能拿到 HTML 错误页）' };
+        continue;
+      }
+      const md5 = createHash('md5').update(buffer).digest('hex');
+      if (expectedMd5 && md5 !== String(expectedMd5).toLowerCase()) {
+        return { ok: false, md5, md5Mismatch: true, error: `md5 不符：期望 ${expectedMd5}，实测 ${md5}` };
+      }
+      return { ok: true, buffer, md5 };
+    } catch (e) {
+      last = { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+  return last;
+}
+
+/**
  * 把分片请求的异常归一成短标签，供失败原因统计。
  * 402/403 多是 CDN 防盗链（Referer/UA 不对），超时是线路或源站慢，两者处置完全不同。
  */
@@ -2688,7 +2739,7 @@ export function renderReport(entries, stats = {}) {
 /**
  * 写本机发布目录（web 根目录）。目录不存在时自动创建。
  * @param {string} dir
- * @param {Record<string, string>} files
+ * @param {Record<string, string | Buffer>} files
  */
 export async function publishLocal(dir, files) {
   if (!dir) throw new Error('本机发布目录未配置（publish.local.dir）');
@@ -2705,7 +2756,7 @@ const SFTP_TIMEOUT_MS = 60000;
  * 上传失败不抛错，返回 {ok:false, error} —— 由调用方决定是否影响退出码。
  *
  * @param {object} cfg publish.sftp
- * @param {Record<string, string>} files
+ * @param {Record<string, string | Buffer>} files
  * @param {{spawnImpl?: Function}} [opts]
  * @returns {Promise<{ok: boolean, skipped?: boolean, error?: string}>}
  */
@@ -2809,7 +2860,7 @@ const FTP_TIMEOUT_MS = 60000;
  * 上传失败不抛错，返回 {ok:false, error} —— 由调用方决定是否影响退出码。
  *
  * @param {object} cfg publish.ftp {enabled,host,port,user,password,remoteDir,secure}
- * @param {Record<string, string>} files
+ * @param {Record<string, string | Buffer>} files
  * @param {{spawnImpl?: Function}} [opts]
  * @returns {Promise<{ok: boolean, skipped?: boolean, error?: string}>}
  */

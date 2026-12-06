@@ -13,6 +13,13 @@ test('publishLocal 写出全部文件，目录不存在时自动创建', async (
   assert.ok(existsSync(join(dir, 'report.md')));
 });
 
+test('publishLocal 写 Buffer 内容原样落盘', async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'tvbox-buf-')), 'pub');
+  const buf = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+  await publishLocal(dir, { 'spider.jar': buf });
+  assert.deepEqual(readFileSync(join(dir, 'spider.jar')), buf);
+});
+
 test('publishLocal 目录为空时抛错，不静默成功', async () => {
   await assert.rejects(() => publishLocal('', { a: '1' }), /发布目录/);
 });
