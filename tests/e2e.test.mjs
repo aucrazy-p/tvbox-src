@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, DEFAULTS, encodeBase58 } from '../daily.mjs';
+import { runPipeline, DEFAULTS, encodeBase58, BLUE_SITE_FALLBACK } from '../daily.mjs';
 
 function makeDeps(over = {}) {
   const okProbe = (items) =>
@@ -35,6 +35,16 @@ function makeDeps(over = {}) {
     resolveCspOrigins: async () => ({ resolved: new Map(), stats: { cspTotal: 0, panA: 0, panB: 0, resolvedCount: 0, unresolved: 0, nonCsp: 1, unusableHost: 0, configHost: 0 } }),
     probeAll: okProbe,
     publish: async () => ({ ok: true, local: { ok: true }, sftp: null }),
+    fetchBlueSource: async () => ({
+      site: structuredClone(BLUE_SITE_FALLBACK),
+      spider: './jar/spider.jar;md5;' + 'b'.repeat(32),
+      source: 'fallback',
+    }),
+    fetchBinaryAsset: async (url) => ({
+      ok: true,
+      buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      md5: /panda/.test(url) ? '5c98ab9adb1c5ae8aecc03749fc007fb' : 'b'.repeat(32),
+    }),
     logger: { log() {}, warn() {}, error() {} },
     ...over,
   };
@@ -88,11 +98,12 @@ test('正常流程 exit 0，产物写入 out/<时间戳>/', async () => {
   assert.ok(existsSync(cfgPath), 'config.json 应存在');
   const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
   assert.ok(Array.isArray(cfg.sites));
-  // 豆瓣首页站置顶（sites[0]），不计入 topN
-  assert.equal(cfg.sites.length, 2);
+  // 豆瓣首页站置顶（sites[0]），蓝光源固定 sites[1]，主榜站点后移
+  assert.equal(cfg.sites.length, 3);
   assert.equal(cfg.sites[0].key, 'mrbone-douban');
   assert.equal(cfg.sites[0].api, 'csp_Douban');
-  assert.equal(cfg.sites[1].key, 'A');
+  assert.equal(cfg.sites[1].key, 'bubu-blue');
+  assert.equal(cfg.sites[2].key, 'A');
 
   assert.ok(existsSync(join(r.runDir, 'report.md')));
   assert.ok(existsSync(join(r.runDir, 'sources.txt')));
@@ -153,6 +164,37 @@ test('主榜为空时不写产物、不发布（避免用空配置覆盖线上�
   assert.equal(r.exitCode, 1);
   assert.equal(published, false, '主榜为空时绝不能发布');
   assert.match(r.error, /主榜为空/);
+});
+
+test('端到端：蓝光固定 sites[1]，两个 jar 随 config 发布，全局 spider 不变', async () => {
+  let pubFiles = null;
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-blue-'));
+  const deps = makeDeps({
+    outDir,
+    publish: async (rt, files) => { pubFiles = files; return { ok: true, local: { ok: true }, sftp: null }; },
+    fetchBlueSource: async () => ({
+      site: structuredClone(BLUE_SITE_FALLBACK),
+      spider: './jar/spider.jar;md5;' + 'b'.repeat(32),
+      source: 'fallback',
+    }),
+    fetchBinaryAsset: async (url) => ({
+      ok: true,
+      buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      md5: /panda/.test(url) ? '5c98ab9adb1c5ae8aecc03749fc007fb' : 'b'.repeat(32),
+    }),
+  });
+  const r = await runPipeline(structuredClone(DEFAULTS), deps);
+  assert.equal(r.exitCode, 0);
+  const cfg = JSON.parse(readFileSync(join(r.runDir, 'config.json'), 'utf8'));
+  assert.equal(cfg.sites[0].key, 'mrbone-douban');
+  assert.equal(cfg.sites[1].key, 'bubu-blue');
+  assert.equal(cfg.sites[1].api, 'csp_YunDuo');
+  assert.match(cfg.sites[1].jar, /^\.\/spider\.jar;md5;/);
+  assert.equal(cfg.sites[0].jar, './pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb');
+  assert.equal(cfg.spider, 'https://s1.com/spider.jar', '全局 spider 必须保持 pickSpider 结果不变');
+  assert.ok(Buffer.isBuffer(pubFiles['spider.jar']), 'spider.jar 必须以 Buffer 发布');
+  assert.ok(Buffer.isBuffer(pubFiles['pandaQ261201.png']), '豆瓣 jar 必须以 Buffer 发布');
+  assert.equal(readFileSync(join(r.runDir, 'spider.jar'))[0], 0x50);
 });
 
 test('产物含 luna.txt：Base58 编码的 luna.json，订阅地址可用', async () => {

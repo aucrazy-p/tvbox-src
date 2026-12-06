@@ -2876,6 +2876,20 @@ export function renderReport(entries, stats = {}) {
     );
   });
 
+  lines.push('', '## 本地化与蓝光源（固定 / 未测速）', '');
+  const blueRows = [
+    ['蓝光源来源', stats.blueSource === 'live' ? 'jsm.json 每日抓取' : stats.blueSource === 'fallback' ? '内置兜底常量' : undefined],
+    ['蓝光源固定入榜', stats.bluePinned === true ? 'sites[1]（固定 / 未测速）' : stats.bluePinned === false ? `未入榜：${stats.bluePinReason || '未知'}` : undefined],
+    ['蓝光源 jar md5', stats.blueJar],
+    ['抓取/解析异常', stats.blueError],
+    ['蓝光源告警', stats.blueWarn],
+    ['豆瓣 jar 告警', stats.featuredJarWarn],
+  ];
+  for (const [k, v] of blueRows) {
+    if (v) lines.push(`- **${k}**：${v}`);
+  }
+  if (!stats.blueSource && !stats.featuredJarWarn) lines.push('- 本轮未启用本地化与蓝光源');
+
   return lines.join('\n') + '\n';
 }
 
@@ -3165,6 +3179,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     buildConfig: doBuildConfig = buildConfig,
     renderReport: doRender = renderReport,
     publish: doPublish = publish,
+    fetchBlueSource: doFetchBlue = fetchBlueSource,
+    fetchBinaryAsset: doFetchBinary = fetchBinaryAsset,
     outDir = 'out',
     logger = console,
   } = deps;
@@ -3659,15 +3675,55 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     logger.log(`      主榜 ${main.length}`);
 
     step(9, '组装、写入与发布…');
+    // 全局 spider 一个字不动：pickSpider 原逻辑保留，蓝光只挂自己的 site.jar
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
-    const feat = appendFeatured(config.sites, runtime.featured, blockedHosts);
+
+    // 豆瓣 jar 本地化必须在 appendFeatured 之前——后者直接读 featured.jar 写进 sites[0]
+    const featureJar = runtime && runtime.featured && runtime.featured.enabled !== false
+      && String(runtime.featured.api || '') === 'csp_Douban'
+      ? await localizeFeaturedJar(runtime.featured, doFetchBinary)
+      : { jar: '', asset: null, warn: '' };
+    const featuredCfg = featureJar.jar
+      ? { ...(runtime.featured || {}), jar: featureJar.jar }
+      : runtime.featured;
+    if (featureJar.warn) {
+      stats.featuredJarWarn = featureJar.warn;
+      logger.warn(`      ${featureJar.warn}`);
+    }
+    const feat = appendFeatured(config.sites, featuredCfg, blockedHosts);
     if (feat.added) {
       config.sites = feat.sites;
       stats.featured = config.sites[0].name;
       logger.log(`      置顶豆瓣首页站：${stats.featured}（sites[0]，FongMi 默认首页）`);
     } else if (feat.reason && feat.reason !== 'disabled') {
       logger.warn(`      豆瓣站未追加：${feat.reason}`);
+    }
+
+    // 蓝光源：每天抓 jsm.json；抓不到用兜底常量；固定 sites[1]，不参与测速淘汰
+    const blueCfg = runtime && runtime.source && runtime.source.githubBlue;
+    let blueResult = null;
+    let blueAsset = null;
+    if (blueCfg && blueCfg.enabled !== false) {
+      blueResult = await doFetchBlue(blueCfg.url, blueCfg.api);
+      const spiderLocal = await localizeSpider(blueResult.spider, blueCfg.url, doFetchBinary);
+      blueAsset = spiderLocal.asset;
+      stats.blueSource = blueResult.source;
+      stats.blueJar = spiderLocal.jar ? spiderLocal.md5 : 'remote';
+      if (blueResult.error) stats.blueError = blueResult.error;
+      if (spiderLocal.warn) stats.blueWarn = spiderLocal.warn;
+      const pinned = { ...blueResult.site, jar: spiderLocal.jar || blueResult.site.jar };
+      const pinnedRes = insertPinnedSite(config.sites, pinned);
+      if (pinnedRes.added) {
+        config.sites = pinnedRes.sites;
+        stats.bluePinned = true;
+        logger.log(`      蓝光源固定入榜：${pinned.name}（sites[1]，固定/未测速，来源 ${blueResult.source}）`);
+      } else {
+        stats.bluePinned = false;
+        stats.bluePinReason = pinnedRes.reason;
+        logger.warn(`      蓝光源未入榜：${pinnedRes.reason}`);
+      }
+      if (spiderLocal.warn) logger.warn(`      ${spiderLocal.warn}`);
     }
     const mrbone = buildMrbone(
       runtime.publish && runtime.publish.publicBaseUrl,
@@ -3707,6 +3763,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     writeFileSync(join(runDir, 'config.json'), JSON.stringify(config, null, 2));
     writeFileSync(join(runDir, 'report.md'), report);
     writeFileSync(join(runDir, 'sources.txt'), sourcesTxt);
+    for (const asset of [featureJar.asset, blueAsset]) {
+      if (asset && asset.buffer) writeFileSync(join(runDir, asset.name), asset.buffer);
+    }
 
     // 播放失败明细：汇总原因只说「HTTP 444 有 13 个」，说不出是哪 13 个、在哪个 CDN 上。
     // 落到文件里，下一轮可以直接复制 URL 用 curl 复现，不用再猜。
@@ -3754,6 +3813,9 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       'luna.txt': lunaTxt,
       'report.md': report,
       ...(mrboneJson ? { 'mrbone.json': mrboneJson } : {}),
+      ...(featureJar.asset && featureJar.asset.buffer
+        ? { [featureJar.asset.name]: featureJar.asset.buffer } : {}),
+      ...(blueAsset && blueAsset.buffer ? { [blueAsset.name]: blueAsset.buffer } : {}),
     });
     if (pub.local && pub.local.ok === false) {
       logger.error(`      本机发布失败：${pub.local.error}`);

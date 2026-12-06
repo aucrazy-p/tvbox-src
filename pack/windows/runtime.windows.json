@@ -24,7 +24,12 @@
       "includeAdult": false
     },
     "retries": 2,
-    "lastGoodDir": "out/last-good"
+    "lastGoodDir": "out/last-good",
+    "githubBlue": {
+      "enabled": true,
+      "url": "https://raw.githubusercontent.com/qist/tvbox/master/jsm.json",
+      "api": "csp_YunDuo"
+    }
   },
   "output": {
     "topN": 66,
@@ -52,7 +57,10 @@
     "minMbps": 0.8,
     "concurrency": 6,
     "requirePlayable": true,
-    "hotProbeKeywords": ["斗罗", "仙逆"],
+    "hotProbeKeywords": [
+      "斗罗",
+      "仙逆"
+    ],
     "searchTimeoutMs": 10000,
     "totalMs": 0,
     "playbackTimeoutMs": 8000,
@@ -101,5 +109,9 @@
   },
   "schedule": {
     "onCalendar": "*-*-* 06:00:00"
+  },
+  "asset": {
+    "timeoutMs": 30000,
+    "retries": 2
   }
 }

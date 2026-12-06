@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, DEFAULTS } from '../daily.mjs';
+import { runPipeline, DEFAULTS, BLUE_SITE_FALLBACK } from '../daily.mjs';
 
 function baseDeps(over = {}) {
   const okProbe = (items) => items.map((it) => ({
@@ -20,6 +20,8 @@ function baseDeps(over = {}) {
     probeAll: okProbe,
     buildConfig: (entries) => ({ sites: entries.map((e) => ({ key: e.key, name: e.name, api: e.api })) }),
     publish: async () => ({ ok: true, local: { ok: true }, sftp: null }),
+    fetchBlueSource: async () => ({ site: structuredClone(BLUE_SITE_FALLBACK), spider: '', source: 'fallback' }),
+    fetchBinaryAsset: async () => ({ ok: false, error: 'stub' }),
     logger: { log() {}, warn() {}, error() {} },
     outDir: mkdtempSync(join(tmpdir(), 'tv-deep-')),
     ...over,

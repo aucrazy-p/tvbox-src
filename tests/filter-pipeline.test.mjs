@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, DEFAULTS, rankAndSelect, resolveCspOrigins, matchHost } from '../daily.mjs';
+import { runPipeline, DEFAULTS, rankAndSelect, resolveCspOrigins, matchHost, BLUE_SITE_FALLBACK } from '../daily.mjs';
 
 function deps(over = {}) {
   return {
@@ -29,6 +29,8 @@ function deps(over = {}) {
     applyHardElimination: (xs) => xs,
     computeFinalScore: () => 10,
     publish: async () => ({ ok: true, local: { ok: true }, sftp: null }),
+    fetchBlueSource: async () => ({ site: structuredClone(BLUE_SITE_FALLBACK), spider: '', source: 'fallback' }),
+    fetchBinaryAsset: async () => ({ ok: false, error: 'stub' }),
     logger: { log() {}, warn() {}, error() {} },
     outDir: mkdtempSync(join(tmpdir(), 'tv-filter-')),
     ...over,
