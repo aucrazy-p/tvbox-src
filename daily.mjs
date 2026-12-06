@@ -47,6 +47,12 @@ export const DEFAULTS = {
       url: 'https://raw.githubusercontent.com/qist/tvbox/master/jsm.json',
       api: 'csp_YunDuo',
     },
+    // 多仓订阅外部源清单：123.txt 是 UTF-8 明文 {urls:[{name,url}]}，剥注释后可直接解析
+    subscriptionList: {
+      enabled: true,
+      url: 'https://12586.kstore.space/123.txt',
+      excludeNames: ['戏曲音乐', '少儿频道', '南风', '二月红', '菜妮丝', '小虎斑'],
+    },
     retries: 2,
     lastGoodDir: 'out/last-good',
   },
@@ -2769,6 +2775,44 @@ export function appendFeatured(sites, featured, blockedHosts = []) {
   // 放第一位：FongMi 的首页是 config.getHome()（本地已选）或 sites.get(0)，
   // 只有排在最前面，新装/未选过首页的用户进来才直接落到豆瓣综合页
   return { sites: [item, ...list], added: true };
+}
+
+/**
+ * 抓外部多仓源清单（如 123.txt），按 name 剔除指定项并按 url 去重。
+ * 复用 fetchConfig（已支持剥注释 / 伪装图 / 2423），不重写抓取层。
+ * 全程不抛错：任何失败返回 fallback 空数组，由调用方决定是否降级。
+ * @param {string} url
+ * @param {string[]} excludeNames
+ * @param {{retries?: number, lastGoodDir?: string, fetchImpl?: Function}} [opts]
+ * @returns {Promise<{urls: {name:string,url:string}[], source: string, excluded: number, error?: string}>}
+ */
+export async function fetchSubscriptionList(url, excludeNames = [], opts = {}) {
+  const { retries = 0, lastGoodDir = '', fetchImpl = fetch } = opts;
+  const fail = (error) => ({ urls: [], source: 'fallback', excluded: 0, error });
+  try {
+    const got = await fetchConfig(url, fetchImpl, { retries, lastGoodDir });
+    const list = got.config && got.config.urls;
+    if (!Array.isArray(list)) return fail('urls 字段不是数组');
+    const excludedSet = new Set(
+      (Array.isArray(excludeNames) ? excludeNames : []).map((x) => String(x).trim())
+    );
+    const seen = new Set();
+    const urls = [];
+    let excluded = 0;
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      const link = typeof item.url === 'string' ? item.url.trim() : '';
+      if (!name || !link) continue;
+      if (excludedSet.has(name)) { excluded += 1; continue; }
+      if (seen.has(link)) continue;
+      seen.add(link);
+      urls.push({ name, url: link });
+    }
+    return { urls, source: got.via === 'cached' ? 'cached' : 'live', excluded };
+  } catch (e) {
+    return fail(e && e.message ? e.message : String(e));
+  }
 }
 
 /**
