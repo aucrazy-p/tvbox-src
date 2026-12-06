@@ -2620,6 +2620,68 @@ export async function localizeFeaturedJar(featured, fetchBinary = fetchBinaryAss
   return { jar: `./${name};md5;${pinned}`, asset: { name, buffer: r.buffer }, warn: '' };
 }
 
+/** 蓝光源兜底常量：qist/tvbox jsm.json 里 csp_YunDuo 现成条目，抓不到时用 */
+export const BLUE_SITE_FALLBACK = {
+  key: 'bubu-blue',
+  name: '布布·蓝光（固定）',
+  type: 3,
+  api: 'csp_YunDuo',
+  ext: {
+    host: 'https://323433ssdfd.top',
+    finger: 'WF-2c064bc5b3400788f31b848849bc3a60f835423ba2dfe69d7ea93974c216e4f2',
+    aid: 'com.web.player',
+    sk: 'WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d1',
+    client: '8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a',
+    sign: 'ddtvf65f3a83d6d9ad6f',
+  },
+  searchable: 1,
+  quickSearch: 1,
+  filterable: 1,
+};
+
+/**
+ * 每天从 qist/tvbox 的 jsm.json 提取 csp_YunDuo 站点。
+ * 按 api 匹配（不按名字），抓不到用兜底常量，绝不返回空 site。
+ * @returns {Promise<{site: object, spider: string, source: 'live'|'fallback', error?: string}>}
+ */
+export async function fetchBlueSource(url, api = 'csp_YunDuo', fetchImpl = fetch) {
+  const fallback = () => ({
+    site: structuredClone(BLUE_SITE_FALLBACK), spider: '', source: 'fallback',
+  });
+  try {
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(30000) });
+    if (!res || !res.ok) return { ...fallback(), error: `HTTP ${res ? res.status : '无响应'}` };
+    const jsm = await res.json();
+    const raw = Array.isArray(jsm && jsm.sites)
+      ? jsm.sites.find((s) => s && s.api === api) : null;
+    const spider = typeof (jsm && jsm.spider) === 'string' ? jsm.spider : '';
+    if (!raw) return { ...fallback(), spider, error: `jsm.json 无 ${api} 条目` };
+    const site = {
+      key: 'bubu-blue',
+      name: '布布·蓝光（固定）',
+      type: 3,
+      api,
+      ext: raw.ext !== undefined && raw.ext !== null ? raw.ext : {},
+      searchable: raw.searchable !== undefined ? raw.searchable : 1,
+      quickSearch: raw.quickSearch !== undefined ? raw.quickSearch : 1,
+      filterable: raw.filterable !== undefined ? raw.filterable : 1,
+    };
+    return { site, spider, source: 'live' };
+  } catch (e) {
+    return { ...fallback(), error: String((e && e.message) || e) };
+  }
+}
+
+/** 固定站点插到 sites[1]（豆瓣之后），不改 sites[0]，key 重复不插入 */
+export function insertPinnedSite(sites, pinned) {
+  const list = Array.isArray(sites) ? sites : [];
+  if (!pinned || !pinned.key) return { sites: list, added: false, reason: 'missing-pinned' };
+  if (list.some((s) => s && s.key === pinned.key)) {
+    return { sites: list, added: false, reason: 'duplicate-key' };
+  }
+  return { sites: [list[0], pinned, ...list.slice(1)].filter(Boolean), added: true };
+}
+
 /**
  * 把 featured（豆瓣综合首页）追加到 sites 末尾：不计入 topN，只做附加项。
  * 关闭、缺 api/jar、key 冲突都不追加，返回原因供日志使用。

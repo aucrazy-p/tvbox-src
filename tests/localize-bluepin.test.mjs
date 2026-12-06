@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { fetchBinaryAsset, localizeFeaturedJar, DEFAULTS } from '../daily.mjs';
+import {
+  fetchBinaryAsset, localizeFeaturedJar, fetchBlueSource, insertPinnedSite,
+  BLUE_SITE_FALLBACK, DEFAULTS,
+} from '../daily.mjs';
 
 const fakeFetch = (bytes, status = 200) => async () => ({
   ok: status >= 200 && status < 300,
@@ -77,6 +80,61 @@ test('豆瓣 jar 本地化：下载失败保留远程并告警', async () => {
   assert.equal(r.jar, remote);
   assert.equal(r.asset, null);
   assert.match(r.warn, /timeout/);
+});
+
+test('蓝光源抓取：按 api 匹配而不是按名字', async () => {
+  const jsm = {
+    spider: './jar/spider.jar;md5;eed94600331e52c853b7d62f621967c8',
+    sites: [{ key: 'a', name: '改名了', api: 'csp_YunDuo', type: 3, ext: { host: 'https://h.test' } }],
+  };
+  const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => ({
+    ok: true, json: async () => jsm,
+  }));
+  assert.equal(r.source, 'live');
+  assert.equal(r.site.api, 'csp_YunDuo');
+  assert.equal(r.site.key, 'bubu-blue');
+  assert.equal(r.site.name, '布布·蓝光（固定）');
+  assert.deepEqual(r.site.ext, { host: 'https://h.test' });
+  assert.equal(r.spider, jsm.spider);
+});
+
+test('蓝光源抓取：上游无 csp_YunDuo 用兜底常量', async () => {
+  const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => ({
+    ok: true, json: async () => ({ sites: [{ key: 'other', api: 'csp_X' }] }),
+  }));
+  assert.equal(r.source, 'fallback');
+  assert.equal(r.site.api, 'csp_YunDuo');
+  assert.equal(r.site.ext.finger, BLUE_SITE_FALLBACK.ext.finger);
+});
+
+test('蓝光源抓取：网络异常用兜底常量且记录原因', async () => {
+  const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => {
+    throw new Error('ECONNRESET');
+  });
+  assert.equal(r.source, 'fallback');
+  assert.match(r.error, /ECONNRESET/);
+});
+
+test('蓝光源抓取：兜底常量返回独立副本，不被调用方改写', async () => {
+  const r = await fetchBlueSource('https://x.test/jsm.json', 'csp_YunDuo', async () => {
+    throw new Error('down');
+  });
+  r.site.ext.host = 'https://mutated.test';
+  assert.notEqual(BLUE_SITE_FALLBACK.ext.host, 'https://mutated.test');
+});
+
+test('固定站点插入 sites[1]，豆瓣保持 sites[0]', () => {
+  const sites = [{ key: 'mrbone-douban' }, { key: 'a' }, { key: 'b' }];
+  const r = insertPinnedSite(sites, { key: 'bubu-blue', name: '布布·蓝光（固定）' });
+  assert.equal(r.added, true);
+  assert.deepEqual(r.sites.map((s) => s.key), ['mrbone-douban', 'bubu-blue', 'a', 'b']);
+});
+
+test('固定站点：key 重复不插入', () => {
+  const sites = [{ key: 'mrbone-douban' }, { key: 'bubu-blue' }];
+  const r = insertPinnedSite(sites, { key: 'bubu-blue' });
+  assert.equal(r.added, false);
+  assert.equal(r.reason, 'duplicate-key');
 });
 
 test('DEFAULTS 新增 githubBlue 与 asset 段', () => {
