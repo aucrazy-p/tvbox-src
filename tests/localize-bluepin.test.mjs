@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { fetchBinaryAsset, DEFAULTS } from '../daily.mjs';
+import { fetchBinaryAsset, localizeFeaturedJar, DEFAULTS } from '../daily.mjs';
 
 const fakeFetch = (bytes, status = 200) => async () => ({
   ok: status >= 200 && status < 300,
@@ -43,6 +43,40 @@ test('二进制抓取：HTTP 404 不抛错，返回失败原因', async () => {
   });
   assert.equal(r.ok, false);
   assert.match(r.error, /404/);
+});
+
+test('豆瓣 jar 本地化：md5 相符改相对路径', async () => {
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const md5 = '5c98ab9adb1c5ae8aecc03749fc007fb';
+  const featured = {
+    jar: `http://w.junce.dpdns.org/pandaQ261201.png;md5;${md5}`,
+    api: 'csp_Douban',
+  };
+  const r = await localizeFeaturedJar(featured, async () => ({ ok: true, buffer: bytes, md5 }));
+  assert.equal(r.jar, './pandaQ261201.png;md5;' + md5);
+  assert.equal(r.asset.name, 'pandaQ261201.png');
+  assert.deepEqual(r.asset.buffer, bytes);
+  assert.equal(r.warn, '');
+});
+
+test('豆瓣 jar 本地化：md5 不符保留远程并告警', async () => {
+  const remote = 'http://w.junce.dpdns.org/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb';
+  const r = await localizeFeaturedJar({ jar: remote, api: 'csp_Douban' }, async () => ({
+    ok: false, md5Mismatch: true, error: 'md5 mismatch',
+  }));
+  assert.equal(r.jar, remote);
+  assert.equal(r.asset, null);
+  assert.match(r.warn, /md5/);
+});
+
+test('豆瓣 jar 本地化：下载失败保留远程并告警', async () => {
+  const remote = 'http://w.junce.dpdns.org/pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb';
+  const r = await localizeFeaturedJar({ jar: remote, api: 'csp_Douban' }, async () => ({
+    ok: false, error: 'timeout',
+  }));
+  assert.equal(r.jar, remote);
+  assert.equal(r.asset, null);
+  assert.match(r.warn, /timeout/);
 });
 
 test('DEFAULTS 新增 githubBlue 与 asset 段', () => {

@@ -2587,6 +2587,40 @@ export function buildConfig(entries, spider = '') {
 }
 
 /**
+ * 豆瓣 jar 本地化：下载 → 校验钉死的 md5 → 改相对路径随配置发布。
+ * 不符或下载失败一律保留远程 URL，绝不静默替换。
+ * @param {object} featured runtime.featured
+ * @param {Function} [fetchBinary]
+ * @returns {Promise<{jar: string, asset: {name:string, buffer:Buffer}|null, warn: string}>}
+ */
+export async function localizeFeaturedJar(featured, fetchBinary = fetchBinaryAsset) {
+  const remote = String((featured && featured.jar) || '').trim();
+  if (!remote) return { jar: remote, asset: null, warn: '' };
+  const parts = remote.split(';md5;');
+  const pinned = (parts[1] || '').split(';')[0].toLowerCase();
+  if (!/^[0-9a-f]{32}$/i.test(pinned)) {
+    return { jar: remote, asset: null, warn: '豆瓣 jar 缺 md5 锁定，跳过本地化' };
+  }
+  let name = '';
+  try {
+    name = new URL(parts[0]).pathname.split('/').pop() || '';
+  } catch {
+    return { jar: remote, asset: null, warn: '豆瓣 jar URL 非法，跳过本地化' };
+  }
+  if (!name) return { jar: remote, asset: null, warn: '豆瓣 jar URL 无文件名，跳过本地化' };
+
+  const r = await fetchBinary(parts[0], {
+    expectedMd5: pinned,
+    timeoutMs: (DEFAULTS.asset && DEFAULTS.asset.timeoutMs) || 30000,
+    retries: (DEFAULTS.asset && DEFAULTS.asset.retries) || 2,
+  });
+  if (!r || !r.ok || !r.buffer) {
+    return { jar: remote, asset: null, warn: `豆瓣 jar 本地化失败：${(r && r.error) || '未知原因'}` };
+  }
+  return { jar: `./${name};md5;${pinned}`, asset: { name, buffer: r.buffer }, warn: '' };
+}
+
+/**
  * 把 featured（豆瓣综合首页）追加到 sites 末尾：不计入 topN，只做附加项。
  * 关闭、缺 api/jar、key 冲突都不追加，返回原因供日志使用。
  * @returns {{sites: object[], added: boolean, reason?: string}}
