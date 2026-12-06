@@ -161,9 +161,14 @@ cmd_publish() {
   echo "  2) SFTP 远端 [$(json_get publish.sftp.enabled)]"
   echo "  3) FTP 远端 [$(json_get publish.ftp.enabled)]"
   echo "  4) 关闭某个目标"
+  echo "  5) 订阅域名 publicBaseUrl [$(json_get publish.publicBaseUrl)]"
   echo "  0) 返回"
   read -rp "选择 > " c
   case "$c" in
+    5)
+      read -rp "  订阅域名（如 https://fm.example.com；回车保持当前值）> " base
+      [ -n "$base" ] && json_set publish.publicBaseUrl "$base"
+      ;;
     # 选哪个目标只动哪个目标：改配置并打开开关，其他目标开关不变
     1)
       read -rp "  本机发布目录（回车保持 $(json_get publish.local.dir)）> " ldir
@@ -292,6 +297,7 @@ menu() {
     echo "  定时     $(timer_state)        下次 $(next_run)"
     echo "  发布     本机 ${dir:-未配置}"
     echo "           SFTP $(json_get publish.sftp.enabled)"
+    echo "           域名 $(json_get publish.publicBaseUrl)"
     echo
     echo "  1) 详细状态            5) 查看日志"
     echo "  2) 立即运行一次        6) 配置发布目标"

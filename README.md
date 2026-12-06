@@ -36,8 +36,8 @@ curl -fsSL https://raw.githubusercontent.com/aucrazy-p/tvbox-src/main/deploy/ins
 | `tvbox test` | 自检 |
 | `tvbox uninstall` | 卸载 |
 
-典型流程：装完 → `tvbox config` 填发布目录（1Panel 网站根目录）→ `tvbox run` →
-FongMi 配置地址填 `https://<你的域名>/config.json`。
+典型流程：装完 → `tvbox` 菜单 6 填发布目录（1Panel 网站根目录）和订阅域名（`publicBaseUrl`）→ `tvbox run` →
+FongMi 配置地址填 `https://<你的域名>/config.json`。订阅域名不填则不会生成 `mrbone.json`。
 
 **建议用多仓地址订阅**（FongMi 才会显示自定义名字）：
 

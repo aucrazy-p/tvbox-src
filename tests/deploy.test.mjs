@@ -61,6 +61,13 @@ test('菜单 cmd_publish 目标独立配置独立启用，无组合选项（2026
   assert.match(pub, /publish\.ftp\.enabled true/, '选FTP只启用FTP');
 });
 
+test('菜单 cmd_publish 可设置订阅域名 publicBaseUrl', () => {
+  const sh = read('deploy/tvbox');
+  const pub = sh.slice(sh.indexOf('cmd_publish()'), sh.indexOf('cmd_test()'));
+  assert.match(pub, /5\) 订阅域名|订阅域名 publicBaseUrl/, '发布目标菜单应列出订阅域名设置项');
+  assert.match(pub, /json_set publish\.publicBaseUrl/, '应把输入的域名写入 publish.publicBaseUrl');
+});
+
 test('systemd service 用 oneshot + 超时，timer 有 Persistent', () => {
   const svc = read('deploy/tvbox.service');
   const timer = read('deploy/tvbox.timer');
