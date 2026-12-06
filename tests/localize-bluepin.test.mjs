@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   fetchBinaryAsset, localizeFeaturedJar, fetchBlueSource, insertPinnedSite,
-  BLUE_SITE_FALLBACK, DEFAULTS,
+  localizeSpider, BLUE_SITE_FALLBACK, DEFAULTS,
 } from '../daily.mjs';
 
 const fakeFetch = (bytes, status = 200) => async () => ({
@@ -135,6 +135,43 @@ test('固定站点：key 重复不插入', () => {
   const r = insertPinnedSite(sites, { key: 'bubu-blue' });
   assert.equal(r.added, false);
   assert.equal(r.reason, 'duplicate-key');
+});
+
+test('spider 本地化：成功写本地相对路径', async () => {
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+  const md5 = createHash('md5').update(bytes).digest('hex');
+  const jsmUrl = 'https://raw.githubusercontent.com/qist/tvbox/master/jsm.json';
+  const r = await localizeSpider(
+    './jar/spider.jar;md5;' + md5,
+    jsmUrl,
+    async () => ({ ok: true, buffer: bytes, md5 })
+  );
+  assert.equal(r.jar, './spider.jar;md5;' + md5);
+  assert.equal(r.asset.name, 'spider.jar');
+  assert.equal(r.warn, '');
+});
+
+test('spider 本地化：md5 变化告警但不阻断', async () => {
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+  const actual = createHash('md5').update(bytes).digest('hex');
+  const r = await localizeSpider(
+    './jar/spider.jar;md5;' + '0'.repeat(32),
+    'https://x.test/jsm.json',
+    async () => ({ ok: true, buffer: bytes, md5: actual })
+  );
+  assert.equal(r.jar, './spider.jar;md5;' + actual);
+  assert.match(r.warn, /md5 changed/);
+});
+
+test('spider 本地化：下载失败退回远程 URL', async () => {
+  const r = await localizeSpider(
+    './jar/spider.jar;md5;' + 'a'.repeat(32),
+    'https://x.test/jsm.json',
+    async () => ({ ok: false, error: 'timeout' })
+  );
+  assert.equal(r.asset, null);
+  assert.match(r.jar, /^https:\/\/x\.test\/jar\/spider\.jar;md5;/);
+  assert.match(r.warn, /timeout/);
 });
 
 test('DEFAULTS 新增 githubBlue 与 asset 段', () => {

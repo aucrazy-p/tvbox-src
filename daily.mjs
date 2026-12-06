@@ -2672,6 +2672,55 @@ export async function fetchBlueSource(url, api = 'csp_YunDuo', fetchImpl = fetch
   }
 }
 
+/**
+ * 把 jsm.json 顶层 spider 声明（可能相对路径）绝对化，保留 ;md5; 后缀。
+ * @returns {{url: string, declaredMd5: string}}
+ */
+export function resolveAssetUrl(decl, baseUrl) {
+  const raw = String(decl || '').trim();
+  const [rawUrl, rest] = raw.split(';md5;');
+  const declaredMd5 = (rest || '').split(';')[0].toLowerCase();
+  let url = rawUrl;
+  try {
+    url = new URL(rawUrl, baseUrl).href;
+  } catch {
+    /* 非法 URL 原样返回，交给下载端报错 */
+  }
+  return { url, declaredMd5 };
+}
+
+/**
+ * 蓝光源专属 spider.jar 本地化。md5 与上游声明不符只告警不阻断；
+ * 下载失败退回远程 URL，不伪造本地路径。
+ * @returns {Promise<{jar: string, asset: {name, buffer}|null, warn: string, md5: string}>}
+ */
+export async function localizeSpider(spiderDecl, jsmUrl, fetchBinary = fetchBinaryAsset) {
+  const { url, declaredMd5 } = resolveAssetUrl(spiderDecl, jsmUrl);
+  const remoteJar = `${url}${declaredMd5 ? `;md5;${declaredMd5}` : ''}`;
+  if (!url) {
+    return { jar: '', asset: null, warn: '上游 spider 声明为空', md5: '' };
+  }
+  const r = await fetchBinary(url, {
+    expectedMd5: '',
+    requirePk: true,
+    timeoutMs: (DEFAULTS.asset && DEFAULTS.asset.timeoutMs) || 30000,
+    retries: (DEFAULTS.asset && DEFAULTS.asset.retries) || 2,
+  });
+  if (!r || !r.ok || !r.buffer) {
+    return {
+      jar: remoteJar,
+      asset: null,
+      warn: `spider.jar 本地化失败，退回远程：${(r && r.error) || '未知原因'}`,
+      md5: '',
+    };
+  }
+  const md5 = r.md5 || createHash('md5').update(r.buffer).digest('hex');
+  const warn = declaredMd5 && declaredMd5 !== md5
+    ? `spider.jar md5 changed：上游 ${declaredMd5}，实测 ${md5}`
+    : '';
+  return { jar: `./spider.jar;md5;${md5}`, asset: { name: 'spider.jar', buffer: r.buffer }, warn, md5 };
+}
+
 /** 固定站点插到 sites[1]（豆瓣之后），不改 sites[0]，key 重复不插入 */
 export function insertPinnedSite(sites, pinned) {
   const list = Array.isArray(sites) ? sites : [];
