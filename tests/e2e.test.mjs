@@ -223,6 +223,21 @@ test('mrbone.json 外挂 123.txt 源：我们的仓排第一，外部源跟进�
   assert.match(report, /多仓外部源/);
 });
 
+test('subscriptionList.enabled=false 时不抓取，报告标记 disabled 而非 fallback', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-mrbone-off-'));
+  const runtime = structuredClone(DEFAULTS);
+  runtime.source.subscriptionList.enabled = false;
+  let called = false;
+  const deps = makeDeps({
+    outDir,
+    fetchSubscriptionList: async () => { called = true; return { urls: [], source: 'live', excluded: 0 }; },
+  });
+  const r = await runPipeline(runtime, deps);
+  assert.equal(r.exitCode, 0);
+  assert.equal(called, false);
+  assert.equal(r.stats.subscriptionList.source, 'disabled');
+});
+
 test('mrbone.json：publicBaseUrl 为空时不生成（即使抓到外部源）', async () => {
   const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-mrbone-none-'));
   const deps = makeDeps({

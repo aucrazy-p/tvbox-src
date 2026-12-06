@@ -3791,7 +3791,11 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     // 多仓外部源：抓 123.txt → 剔除指定项 → 外挂到 mrbone.json。
     // 失败只告警并降级为空数组，不阻断主流程（与蓝光源同策略）。
     const subCfg = runtime.source && runtime.source.subscriptionList;
-    let subscription = { urls: [], source: 'fallback', excluded: 0 };
+    let subscription = {
+      urls: [],
+      source: subCfg && subCfg.enabled === false ? 'disabled' : 'fallback',
+      excluded: 0,
+    };
     if (subCfg && subCfg.enabled !== false) {
       subscription = await doFetchSubscriptionList(subCfg.url, subCfg.excludeNames, {
         retries: runtime.source && runtime.source.retries,
