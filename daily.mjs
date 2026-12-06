@@ -3741,15 +3741,37 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
     const spider = pickSpider(sites);
     const config = doBuildConfig(main, spider);
 
-    // 豆瓣 jar 本地化必须在 appendFeatured 之前——后者直接读 featured.jar 写进 sites[0]
-    const featureJar = runtime && runtime.featured && runtime.featured.enabled !== false
-      && String(runtime.featured.api || '') === 'csp_Douban'
-      ? await localizeFeaturedJar(runtime.featured, doFetchBinary, runtime.asset)
-      : { jar: '', asset: null, warn: '' };
+    // 蓝光源：每天抓 jsm.json；抓不到用兜底常量。先抓并本地化 jar，
+    // 让豆瓣 sites[0] 能动态复用同一份 spider.jar（A+）；插入 sites[1] 放到 appendFeatured 之后。
+    const blueCfg = runtime && runtime.source && runtime.source.githubBlue;
+    let blueResult = null;
+    let blueAsset = null;
+    let blueJarDecl = '';
+    let blueJarLocal = '';
+    if (blueCfg && blueCfg.enabled !== false) {
+      blueResult = await doFetchBlue(blueCfg.url, blueCfg.api);
+      const spiderLocal = await localizeSpider(blueResult.spider, blueCfg.url, doFetchBinary, runtime.asset);
+      blueAsset = spiderLocal.asset;
+      blueJarDecl = spiderLocal.jar || '';
+      blueJarLocal = spiderLocal.asset && spiderLocal.asset.buffer ? spiderLocal.jar : '';
+      stats.blueSource = blueResult.source;
+      stats.blueJar = spiderLocal.jar ? spiderLocal.md5 : 'remote';
+      if (blueResult.error) stats.blueError = blueResult.error;
+      if (spiderLocal.warn) stats.blueWarn = spiderLocal.warn;
+    }
+
+    // 豆瓣 jar 本地化必须在 appendFeatured 之前——后者直接读 featured.jar 写进 sites[0]。
+    // 蓝光源 jar 本地化成功时直接复用，和潇洒同一套插件来源；否则回退独立 pandaQ jar。
+    const featureJar = blueJarLocal
+      ? { jar: blueJarLocal, asset: null, warn: '', local: true, reused: true }
+      : (runtime && runtime.featured && runtime.featured.enabled !== false
+        && String(runtime.featured.api || '') === 'csp_Douban'
+        ? await localizeFeaturedJar(runtime.featured, doFetchBinary, runtime.asset)
+        : { jar: '', asset: null, warn: '' });
     const featuredCfg = featureJar.jar
       ? { ...(runtime.featured || {}), jar: featureJar.jar }
       : runtime.featured;
-    stats.featuredJar = featureJar.local ? '本地化' : '远程';
+    stats.featuredJar = featureJar.reused ? '复用蓝光源 spider.jar' : (featureJar.local ? '本地化' : '远程');
     if (featureJar.warn) {
       stats.featuredJarWarn = featureJar.warn;
       logger.warn(`      ${featureJar.warn}`);
@@ -3763,19 +3785,8 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
       logger.warn(`      豆瓣站未追加：${feat.reason}`);
     }
 
-    // 蓝光源：每天抓 jsm.json；抓不到用兜底常量；固定 sites[1]，不参与测速淘汰
-    const blueCfg = runtime && runtime.source && runtime.source.githubBlue;
-    let blueResult = null;
-    let blueAsset = null;
-    if (blueCfg && blueCfg.enabled !== false) {
-      blueResult = await doFetchBlue(blueCfg.url, blueCfg.api);
-      const spiderLocal = await localizeSpider(blueResult.spider, blueCfg.url, doFetchBinary, runtime.asset);
-      blueAsset = spiderLocal.asset;
-      stats.blueSource = blueResult.source;
-      stats.blueJar = spiderLocal.jar ? spiderLocal.md5 : 'remote';
-      if (blueResult.error) stats.blueError = blueResult.error;
-      if (spiderLocal.warn) stats.blueWarn = spiderLocal.warn;
-      const pinned = { ...blueResult.site, jar: spiderLocal.jar || blueResult.site.jar };
+    if (blueResult) {
+      const pinned = { ...blueResult.site, jar: blueJarDecl || blueResult.site.jar };
       const pinnedRes = insertPinnedSite(config.sites, pinned);
       if (pinnedRes.added) {
         config.sites = pinnedRes.sites;
@@ -3786,7 +3797,7 @@ export async function runPipeline(runtime, deps = {}, opts = {}) {
         stats.bluePinReason = pinnedRes.reason;
         logger.warn(`      蓝光源未入榜：${pinnedRes.reason}`);
       }
-      if (spiderLocal.warn) logger.warn(`      ${spiderLocal.warn}`);
+      if (stats.blueWarn) logger.warn(`      ${stats.blueWarn}`);
     }
     // 多仓外部源：抓 123.txt → 剔除指定项 → 外挂到 mrbone.json。
     // 失败只告警并降级为空数组，不阻断主流程（与蓝光源同策略）。

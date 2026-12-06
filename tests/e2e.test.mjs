@@ -167,7 +167,7 @@ test('主榜为空时不写产物、不发布（避免用空配置覆盖线上�
   assert.match(r.error, /主榜为空/);
 });
 
-test('端到端：蓝光固定 sites[1]，两个 jar 随 config 发布，全局 spider 不变', async () => {
+test('端到端：豆瓣与蓝光动态共用 spider.jar，pandaQ 不再下载，全局 spider 不变', async () => {
   let pubFiles = null;
   const outDir = mkdtempSync(join(tmpdir(), 'tv-e2e-blue-'));
   const deps = makeDeps({
@@ -190,12 +190,38 @@ test('端到端：蓝光固定 sites[1]，两个 jar 随 config 发布，全局 
   assert.equal(cfg.sites[0].key, 'mrbone-douban');
   assert.equal(cfg.sites[1].key, 'bubu-blue');
   assert.equal(cfg.sites[1].api, 'csp_YunDuo');
-  assert.match(cfg.sites[1].jar, /^\.\/spider\.jar;md5;/);
-  assert.equal(cfg.sites[0].jar, './pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb');
+  assert.equal(cfg.sites[1].jar, `./spider.jar;md5;${'b'.repeat(32)}`);
+  assert.equal(cfg.sites[0].jar, cfg.sites[1].jar, '豆瓣应动态复用当天 spider.jar 声明');
   assert.equal(cfg.spider, 'https://s1.com/spider.jar', '全局 spider 必须保持 pickSpider 结果不变');
   assert.ok(Buffer.isBuffer(pubFiles['spider.jar']), 'spider.jar 必须以 Buffer 发布');
-  assert.ok(Buffer.isBuffer(pubFiles['pandaQ261201.png']), '豆瓣 jar 必须以 Buffer 发布');
+  assert.equal(pubFiles['pandaQ261201.png'], undefined, '复用 spider.jar 时不再下载/发布 pandaQ');
+  assert.equal(existsSync(join(r.runDir, 'pandaQ261201.png')), false);
   assert.equal(readFileSync(join(r.runDir, 'spider.jar'))[0], 0x50);
+  assert.equal(r.stats.featuredJar, '复用蓝光源 spider.jar');
+});
+
+test('蓝光源关闭或 jar 本地化失败时，豆瓣回退到独立 pandaQ jar', async () => {
+  for (const mode of ['disabled', 'download-fail']) {
+    const runtime = structuredClone(DEFAULTS);
+    if (mode === 'disabled') runtime.source.githubBlue.enabled = false;
+    let pubFiles = null;
+    const r = await runPipeline(runtime, makeDeps({
+      outDir: mkdtempSync(join(tmpdir(), 'tv-e2e-fallback-')),
+      publish: async (rt, files) => { pubFiles = files; return { ok: true, local: { ok: true }, sftp: null }; },
+      fetchBinaryAsset: async (url) => {
+        if (/panda/.test(url)) {
+          return { ok: true, buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]), md5: '5c98ab9adb1c5ae8aecc03749fc007fb' };
+        }
+        return mode === 'download-fail'
+          ? { ok: false, error: 'stub' }
+          : { ok: true, buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]), md5: 'b'.repeat(32) };
+      },
+    }));
+    assert.equal(r.exitCode, 0, mode);
+    const cfg = JSON.parse(readFileSync(join(r.runDir, 'config.json'), 'utf8'));
+    assert.equal(cfg.sites[0].jar, './pandaQ261201.png;md5;5c98ab9adb1c5ae8aecc03749fc007fb', mode);
+    assert.ok(Buffer.isBuffer(pubFiles['pandaQ261201.png']), mode);
+  }
 });
 
 test('mrbone.json 外挂 123.txt 源：我们的仓排第一，外部源跟进，publicBaseUrl 必填', async () => {

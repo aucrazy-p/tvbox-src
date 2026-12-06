@@ -104,8 +104,8 @@ node daily.mjs --help                  # 帮助
 
 产物：`out/<时间戳>/config.json + mrbone.json + report.md + sources.txt`，`out/latest` 是最新一次的入口。
 `mrbone.json` 是多仓订阅：第一仓永远是 `Mr.Bone`（指向本轮 config.json，经过测速），后面跟进 `source.subscriptionList` 采集的外部源（不测速）。**必须填 `publish.publicBaseUrl` 才会生成 mrbone.json**，为空则整个文件不产出。
-豆瓣 jar 与蓝光源 spider.jar 校验通过后随配置一起发布在根目录（`./pandaQ261201.png` / `./spider.jar`）。
-**相对路径只对通过订阅 URL 导入的客户端生效**；把 `config.json` 当本地文件导入时，这两个 jar 找不到，对应站点会失效。
+豆瓣首页与蓝光源动态共用同一份 `./spider.jar;md5;...`（与潇洒同源，md5 每天跟着上游走）：jar 校验通过后随配置发布在根目录；仅当蓝光源关闭或 jar 本地化失败时，豆瓣才回退到独立的 `./pandaQ261201.png;md5;...`。
+**相对路径只对通过订阅 URL 导入的客户端生效**；把 `config.json` 当本地文件导入时，jar 找不到，对应站点会失效。
 
 `report.md` 的「清晰度」列取 `RESOLUTION` 或 ffprobe 的高度；未测到写「未知」。
 「未凑满 topN 缺口」> 0 说明本次验证通过的站不足 66 个，程序不会用未验证站补位。
