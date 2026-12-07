@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFeatured, buildMrbone } from '../daily.mjs';
+import { appendFeatured, buildMrbone, formatBeijingTime } from '../daily.mjs';
 
 const featured = {
   enabled: true,
@@ -60,7 +60,18 @@ test('appendFeatured api 或 jar 为空时不追加', () => {
 
 test('buildMrbone 生成 FongMi 多仓格式，末尾斜杠自动去掉', () => {
   const r = buildMrbone('https://fm.785211.xyz/', 'Mr.Bone');
-  assert.deepEqual(r, { urls: [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }] });
+  assert.deepEqual(r.urls, [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }]);
+});
+
+test('buildMrbone 顶层带 generatedAt（北京时间 +08:00），便于判断每日更新是否中断', () => {
+  const r = buildMrbone('https://fm.785211.xyz', 'Mr.Bone', [], new Date('2026-12-06T22:12:20Z'));
+  assert.match(r.generatedAt, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \+08:00$/);
+  // UTC 22:12 应显示为北京时间次日 06:12
+  assert.equal(r.generatedAt, '2026-12-07 06:12:20 +08:00');
+});
+
+test('formatBeijingTime 跨日不退回前一天（UTC 23:59 → 次日 07:59）', () => {
+  assert.equal(formatBeijingTime(new Date('2026-12-06T23:59:59Z')), '2026-12-07 07:59:59 +08:00');
 });
 
 test('buildMrbone publicBaseUrl 为空时返回 null', () => {
@@ -74,14 +85,14 @@ test('buildMrbone 带 externalUrls：我们的仓排第一，外部源跟进', (
     { name: '嗷呜', url: 'http://a.test/8' },
   ];
   const r = buildMrbone('https://fm.785211.xyz/', 'Mr.Bone', external);
-  assert.deepEqual(r, { urls: [
+  assert.deepEqual(r.urls, [
     { name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' },
     { name: '饭太硬', url: 'http://a.test/1' },
     { name: '嗷呜', url: 'http://a.test/8' },
-  ] });
+  ]);
 });
 
 test('buildMrbone 不传 externalUrls 时行为与旧版一致', () => {
   const r = buildMrbone('https://fm.785211.xyz', 'Mr.Bone');
-  assert.deepEqual(r, { urls: [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }] });
+  assert.deepEqual(r.urls, [{ name: 'Mr.Bone', url: 'https://fm.785211.xyz/config.json' }]);
 });

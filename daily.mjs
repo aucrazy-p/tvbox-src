@@ -2816,20 +2816,35 @@ export async function fetchSubscriptionList(url, excludeNames = [], opts = {}) {
 }
 
 /**
- * FongMi 多仓包装：{urls:[{name,url}]}。FongMi 只认多仓里的 name，
+ * 北京时间（UTC+8）可读时间戳，形如 2026-12-07 06:12:20 +08:00。
+ * 不用 toISOString()：那是 UTC，晚上 22 点生成的会显示成前一天，判断“断没断”会被坑。
+ * @param {Date} [now]
+ * @returns {string}
+ */
+export function formatBeijingTime(now = new Date()) {
+  const d = new Date(new Date(now).getTime() + 8 * 3600 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`
+    + ` ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} +08:00`;
+}
+
+/**
+ * FongMi 多仓包装：{generatedAt, urls:[{name,url}]}。FongMi 只认多仓里的 name，
  * 单仓 config.json 顶层的 name 不生效。publicBaseUrl 为空时返回 null（不生成）。
  * externalUrls 传入时跟在我们自己的仓后面（我们的仓排第一，FongMi 默认加载）。
+ * generatedAt 供人工查看每日更新是否中断；FongMi 忽略顶层未知字段。
  * @param {string} publicBaseUrl
  * @param {string} name 我们自己的仓名
  * @param {{name:string,url:string}[]} [externalUrls]
- * @returns {{urls: {name: string, url: string}[]} | null}
+ * @param {Date} [now] 仅测试注入，默认取当前时间
+ * @returns {{generatedAt: string, urls: {name: string, url: string}[]} | null}
  */
-export function buildMrbone(publicBaseUrl, name, externalUrls = []) {
+export function buildMrbone(publicBaseUrl, name, externalUrls = [], now = new Date()) {
   const base = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return null;
   const urls = [{ name: String(name || 'Mr.Bone'), url: `${base}/config.json` }];
   if (Array.isArray(externalUrls)) urls.push(...externalUrls);
-  return { urls };
+  return { generatedAt: formatBeijingTime(now), urls };
 }
 
 /** 生成人读报告，失败与排除原因都要如实记录，不粉饰 */
