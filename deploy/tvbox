@@ -288,6 +288,40 @@ cmd_uninstall() {
   exec "$APP_DIR/uninstall.sh"
 }
 
+cmd_update() {
+  need_root update
+  [ -d "$APP_DIR/.git" ] || { echo "找不到 $APP_DIR/.git，先跑一次部署安装" >&2; exit 1; }
+  local before after cal
+  before="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "更新代码（当前 $before）…"
+  # core.fileMode=false 规避权限位漂移（install.sh 里记过的坑），否则 ff-only 会被误判为本地修改挡住
+  if ! git -C "$APP_DIR" -c core.fileMode=false pull --ff-only; then
+    echo "更新失败：git pull 没成功（网络不通或本地有改动），沿用现有代码。" >&2
+    return 1
+  fi
+  after="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+  # 菜单与 systemd 单元是安装时从仓库拷出去的，pull 不会刷新它们；这里一并同步。
+  if [ -f "$APP_DIR/deploy/tvbox" ]; then
+    # 先写临时文件再 rename：直接覆盖正在执行的脚本会撞 text file busy
+    cp "$APP_DIR/deploy/tvbox" "$BIN.new" && chmod +x "$BIN.new" && mv -f "$BIN.new" "$BIN"
+  fi
+  [ -f "$APP_DIR/deploy/tvbox.service" ] && cp "$APP_DIR/deploy/tvbox.service" /etc/systemd/system/tvbox.service
+  if [ -f "$APP_DIR/deploy/tvbox.timer" ]; then
+    cp "$APP_DIR/deploy/tvbox.timer" /etc/systemd/system/tvbox.timer
+    # 用户在 runtime.json 里改过定时时间的话，别被仓库默认值冲掉
+    cal="$(json_get schedule.onCalendar)"
+    [ -n "$cal" ] && sed -i "s|^OnCalendar=.*|OnCalendar=$cal|" /etc/systemd/system/tvbox.timer
+  fi
+  systemctl daemon-reload
+  echo "代码 $before → $after；菜单与定时任务配置已同步。"
+  if [ "$before" = "$after" ]; then
+    echo "已是最新版本。"
+  else
+    echo "更新完成。要立刻生效选 2 立即运行一次，否则等下次定时运行。"
+  fi
+}
+
 menu() {
   while true; do
     clear 2>/dev/null || true
@@ -303,7 +337,7 @@ menu() {
     echo "  2) 立即运行一次        6) 配置发布目标"
     echo "  3) 启动定时器          7) 测试发布连接"
     echo "  4) 停止定时器          8) 卸载"
-    echo "                         0) 退出"
+    echo "  9) 更新代码            0) 退出"
     echo
     read -rp "  选择 > " c
     echo
@@ -316,6 +350,7 @@ menu() {
       6) cmd_publish ;;
       7) cmd_test ;;
       8) read -rp "  确认卸载？[y/N] > " y; [ "$y" = "y" ] && cmd_uninstall ;;
+      9) cmd_update ;;
       0) exit 0 ;;
       *) echo "  无效选择" ;;
     esac
@@ -335,11 +370,12 @@ case "${1:-}" in
   publish)    cmd_publish ;;
   test)       cmd_test ;;
   uninstall)  cmd_uninstall ;;
+  update)     cmd_update ;;
   paths)      print_paths ;;
   ""|menu)
     if [ -t 0 ]; then menu; else cmd_status; fi ;;
   -h|--help)
-    echo "用法: tvbox [status|run|start|stop|logs [-f]|config|reload|publish|test|uninstall|paths]"
+    echo "用法: tvbox [status|run|start|stop|logs [-f]|config|reload|publish|test|uninstall|update|paths]"
     echo "      不带参数进入交互菜单" ;;
   *) echo "未知命令: $1" >&2; exit 1 ;;
 esac

@@ -93,6 +93,21 @@ test('菜单脚本含状态/启动/停止/运行/日志/配置/测试/卸载八�
   }
 });
 
+test('菜单 9 更新代码：pull + 同步菜单/单元，保留自定义定时时间', () => {
+  const sh = read('deploy/tvbox');
+  assert.match(sh, /9\) 更新代码/);
+  assert.match(sh, /update\)\s+cmd_update/);
+  const body = sh.slice(sh.indexOf('cmd_update()'), sh.indexOf('menu()'));
+  assert.match(body, /pull --ff-only/, '应只做快进合并，不覆盖本地改动');
+  assert.match(body, /core\.fileMode=false/, '应规避权限位漂移导致的 pull 失败');
+  assert.match(body, /cp "\$APP_DIR\/deploy\/tvbox" "\$BIN\.new"[\s\S]{0,120}mv -f/, '菜单要先写临时文件再原子替换');
+  assert.match(body, /\/etc\/systemd\/system\/tvbox\.service/);
+  assert.match(body, /\/etc\/systemd\/system\/tvbox\.timer/);
+  assert.match(body, /json_get schedule\.onCalendar/, '同步 timer 后要恢复用户自定义的 OnCalendar');
+  assert.match(body, /systemctl daemon-reload/);
+  assert.match(body, /return 1/, 'pull 失败必须报错，不能继续刷新菜单');
+});
+
 test('菜单「立即运行」直接前台跑 node，不再等 systemctl 阻塞后才订阅日志', () => {
   const sh = read('deploy/tvbox');
   const body = sh.slice(sh.indexOf('cmd_run()'), sh.indexOf('cmd_start()'));
