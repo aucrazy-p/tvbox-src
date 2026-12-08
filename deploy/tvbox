@@ -8,6 +8,8 @@ APP_DIR="/opt/tvbox"
 CFG="$APP_DIR/runtime.json"
 SERVICE="tvbox.service"
 TIMER="tvbox.timer"
+# install.sh 里也有同名变量，但菜单是 cp 出去的独立脚本，必须自带定义（set -u 下漏一个就炸）
+BIN="/usr/local/bin/tvbox"
 
 C_OK=$(printf '\033[32m'); C_NO=$(printf '\033[31m'); C_DIM=$(printf '\033[2m'); C_0=$(printf '\033[0m')
 
@@ -328,16 +330,20 @@ menu() {
     local dir; dir="$(json_get publish.local.dir)"
     echo "  TVBox 配置聚合 · 管理菜单"
     echo "  ──────────────────────────────────────────"
-    echo "  定时     $(timer_state)        下次 $(next_run)"
-    echo "  发布     本机 ${dir:-未配置}"
-    echo "           SFTP $(json_get publish.sftp.enabled)"
-    echo "           域名 $(json_get publish.publicBaseUrl)"
+    echo "  定时   $(timer_state)   下次 $(next_run)"
+    echo "  本机   ${dir:-未配置}"
+    echo "  域名   $(json_get publish.publicBaseUrl)"
     echo
-    echo "  1) 详细状态            5) 查看日志"
-    echo "  2) 立即运行一次        6) 配置发布目标"
-    echo "  3) 启动定时器          7) 测试发布连接"
-    echo "  4) 停止定时器          8) 卸载"
-    echo "  9) 更新代码            0) 退出"
+    echo "  1) 详细状态"
+    echo "  2) 立即运行一次"
+    echo "  3) 启动定时器"
+    echo "  4) 停止定时器"
+    echo "  5) 查看日志"
+    echo "  6) 配置发布目标"
+    echo "  7) 测试发布连接"
+    echo "  8) 卸载"
+    echo "  9) 更新代码"
+    echo "  0) 退出"
     echo
     read -rp "  选择 > " c
     echo

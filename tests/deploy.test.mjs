@@ -106,6 +106,17 @@ test('菜单 9 更新代码：pull + 同步菜单/单元，保留自定义定时
   assert.match(body, /json_get schedule\.onCalendar/, '同步 timer 后要恢复用户自定义的 OnCalendar');
   assert.match(body, /systemctl daemon-reload/);
   assert.match(body, /return 1/, 'pull 失败必须报错，不能继续刷新菜单');
+  assert.match(sh, /^BIN="\/usr\/local\/bin\/tvbox"$/m, '菜单是独立脚本，必须自带 BIN 定义（set -u 下漏定义会直接炸）');
+});
+
+test('菜单单列排布：9 项各占一行，不与 0) 退出挤在同一行', () => {
+  const sh = read('deploy/tvbox');
+  const menuBody = sh.slice(sh.indexOf('menu()'), sh.indexOf('case "${1:-}"'));
+  const lines = menuBody.split('\n').map((l) => l.trim());
+  for (const label of ['1) 详细状态', '2) 立即运行一次', '3) 启动定时器', '4) 停止定时器',
+    '5) 查看日志', '6) 配置发布目标', '7) 测试发布连接', '8) 卸载', '9) 更新代码', '0) 退出']) {
+    assert.ok(lines.includes(`echo "  ${label}"`), label + ' 必须独占一行');
+  }
 });
 
 test('菜单「立即运行」直接前台跑 node，不再等 systemctl 阻塞后才订阅日志', () => {
